@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.entity.UserPermission
 import com.example.data.entity.UserRole
+import com.example.data.entity.ClientEntity
 import com.example.service.AesVaultManager
 import com.example.service.GeofenceService
 import org.junit.Assert.*
@@ -107,20 +108,39 @@ class RoleAndGeofenceUnitTest {
     }
 
     @Test
-    fun testCrossDeviceInviteResolution() = kotlinx.coroutines.runBlocking {
+    fun testUnknownInviteCodesAreNotSynthesized() = kotlinx.coroutines.runBlocking {
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.database.AppDatabase::class.java).build()
         val repo = com.example.data.repository.ShiftTrackRepository(db, context)
 
-        // Test dynamic resolution of cross-device EMP invite
-        val empInvite = repo.getInviteByCode("EMP-8921")
-        assertNotNull(empInvite)
-        assertEquals("EMPLOYEE", empInvite?.role)
+        assertNull(repo.getInviteByCode("EMP-8921"))
+        assertNull(repo.getInviteByCode("CLI-3412"))
 
-        // Test dynamic resolution of cross-device CLI invite
-        val cliInvite = repo.getInviteByCode("CLI-3412")
-        assertNotNull(cliInvite)
-        assertEquals("CLIENT", cliInvite?.role)
+        db.close()
+    }
+
+    @Test
+    fun newWorkspaceUsersDoNotReceiveLocalPasswordAccounts() = kotlinx.coroutines.runBlocking {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.database.AppDatabase::class.java).build()
+        val repo = com.example.data.repository.ShiftTrackRepository(db, context)
+
+        val clientId = repo.addClient(
+            ClientEntity(
+                companyName = "Northwind",
+                contactPerson = "Taylor",
+                email = "taylor@example.com"
+            )
+        )
+        assertNull(db.userDao().getUserByClientId(clientId))
+
+        val employeeId = repo.addEmployee(
+            displayName = "Alex Employee",
+            phone = "",
+            email = "alex@example.com",
+            hourlyPayRate = 30.0
+        )
+        assertEquals("", db.userDao().getUserById(employeeId)?.password)
 
         db.close()
     }

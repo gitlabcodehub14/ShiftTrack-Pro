@@ -11,6 +11,7 @@ import com.google.firebase.firestore.ServerTimestamp
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Date
 
 enum class OperationType(val value: String) {
     CREATE("create"),
@@ -72,6 +73,68 @@ data class CloudUserProfile(
         "displayName" to displayName.ifBlank { "Handyman Client" }.take(100),
         "email" to email.ifBlank { "user@handymandepataz.internal" }.take(150),
         "role" to role,
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+}
+
+@IgnoreExtraProperties
+data class CloudWorkspaceMember(
+    @DocumentId val id: String = "",
+    val authUid: String = "",
+    val workspaceId: String = "",
+    val email: String = "",
+    val role: String = "",
+    val localId: Long = 0L,
+    val displayName: String = "",
+    val inviteCode: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@IgnoreExtraProperties
+data class CloudWorkspaceInvite(
+    @DocumentId val id: String = "",
+    val workspaceId: String = "",
+    val role: String = "",
+    val localId: Long = 0L,
+    val targetName: String = "",
+    val email: String = "",
+    val usedBy: String? = null,
+    val expiresAt: Timestamp? = null
+) {
+    fun toCreateMap(): Map<String, Any> = mapOf(
+        "workspaceId" to workspaceId,
+        "role" to role,
+        "localId" to localId,
+        "targetName" to targetName.take(120),
+        "email" to email.trim().lowercase().take(150),
+        "usedBy" to "",
+        "createdAt" to FieldValue.serverTimestamp(),
+        "expiresAt" to Timestamp(Date(System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000))
+    )
+}
+
+@IgnoreExtraProperties
+data class CloudEmployeeRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val localId: Long = 0L,
+    val displayName: String = "",
+    val email: String = "",
+    val phone: String = "",
+    val hourlyPayRate: Double = 0.0,
+    val active: Boolean = true,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun toCreateMap(): Map<String, Any> = mapOf(
+        "userId" to userId,
+        "localId" to localId,
+        "displayName" to displayName.ifBlank { "Employee" }.take(100),
+        "email" to email.trim().lowercase().take(150),
+        "phone" to phone.take(40),
+        "hourlyPayRate" to hourlyPayRate.coerceIn(0.0, 5000.0),
+        "active" to active,
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp()
     )
@@ -185,6 +248,10 @@ data class CloudShiftLog(
     val submissionLng: Double = 0.0,
     val distanceFromSiteMeters: Double = 0.0,
     val isGeofenceVerified: Boolean = false,
+    val employeeLocalId: Long? = null,
+    val employeeEmail: String = "",
+    val jobSiteLocalId: Long? = null,
+    val clientLocalId: Long? = null,
     val workSummary: String = "",
     val status: String = "PENDING",
     val verifiedBy: String? = null,
@@ -206,6 +273,10 @@ data class CloudShiftLog(
         "submissionLng" to submissionLng.coerceIn(-180.0, 180.0),
         "distanceFromSiteMeters" to maxOf(0.0, distanceFromSiteMeters),
         "isGeofenceVerified" to isGeofenceVerified,
+        "employeeLocalId" to employeeLocalId,
+        "employeeEmail" to employeeEmail.trim().lowercase().take(150),
+        "jobSiteLocalId" to jobSiteLocalId,
+        "clientLocalId" to clientLocalId,
         "workSummary" to workSummary.take(2000),
         "status" to if (status in listOf("PENDING", "APPROVED", "FLAGGED")) status else "PENDING",
         "verifiedBy" to verifiedBy?.take(100),
@@ -224,6 +295,7 @@ data class CloudInvoiceRecord(
     val invoiceNumber: String = "",
     val clientName: String = "",
     val jobSiteLocalId: Long = 0L,
+    val clientLocalId: Long? = null,
     val month: Long = 1L,
     val year: Long = 2026L,
     val totalHours: Double = 0.0,
@@ -241,6 +313,7 @@ data class CloudInvoiceRecord(
         "invoiceNumber" to invoiceNumber.ifBlank { "INV-000" }.take(60),
         "clientName" to clientName.ifBlank { "Client" }.take(120),
         "jobSiteLocalId" to jobSiteLocalId,
+        "clientLocalId" to clientLocalId,
         "month" to month.coerceIn(1L, 12L),
         "year" to year.coerceIn(2020L, 2100L),
         "totalHours" to totalHours.coerceIn(0.0, 10000.0),
@@ -251,5 +324,5 @@ data class CloudInvoiceRecord(
         "sha256Seal" to sha256Seal.padEnd(8, '0').take(128),
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp()
-    )
+    ).filterValues { it != null } as Map<String, Any>
 }

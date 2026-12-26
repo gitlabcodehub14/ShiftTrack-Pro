@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -22,21 +21,21 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.auth.GoogleSignInButton
 import com.example.data.entity.InviteTokenEntity
+import com.example.data.entity.UserAccountEntity
 import com.example.ui.theme.*
+import com.google.firebase.auth.FirebaseUser
 
 @Composable
 fun JoinWithInviteScreen(
     initialCode: String = "",
     onValidateCode: (String, (InviteTokenEntity?, String?) -> Unit) -> Unit,
-    onRegister: (String, String, String, String, (Result<*>) -> Unit) -> Unit,
+    onRegister: (String, String, FirebaseUser, (Result<UserAccountEntity>) -> Unit) -> Unit,
     onBackToLogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -46,10 +45,6 @@ fun JoinWithInviteScreen(
     var validationError by remember { mutableStateOf<String?>(null) }
 
     var fullName by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
     var registrationError by remember { mutableStateOf<String?>(null) }
     var isRegistering by remember { mutableStateOf(false) }
 
@@ -66,9 +61,6 @@ fun JoinWithInviteScreen(
                 if (invite != null) {
                     validatedInvite = invite
                     fullName = invite.targetName
-                    if (username.isBlank()) {
-                        username = invite.targetName.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
-                    }
                     validationError = null
                 } else {
                     validationError = err ?: "Invalid invite code. Please check with your administrator."
@@ -165,7 +157,7 @@ fun JoinWithInviteScreen(
                                 letterSpacing = 1.sp
                             )
                             Text(
-                                text = "Format: EMP-XXXX (Staff) or CLI-XXXX (Client)",
+                                text = "Enter the unique code from your administrator.",
                                 color = GunmetalTextMuted,
                                 fontSize = 11.sp
                             )
@@ -219,10 +211,6 @@ fun JoinWithInviteScreen(
                                         if (invite != null) {
                                             validatedInvite = invite
                                             fullName = invite.targetName
-                                            if (username.isBlank()) {
-                                                // Pre-populate suggested username based on target name
-                                                username = invite.targetName.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
-                                            }
                                             validationError = null
                                         } else {
                                             validationError = err ?: "Invalid invite code. Please check with your administrator."
@@ -273,9 +261,9 @@ fun JoinWithInviteScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = if (isClient) {
-                                        "Company Profile: ${validatedInvite!!.targetName}\nAccessing verified invoices, billable hours, and work site audit photos."
+                                        "Company Profile: ${validatedInvite!!.targetName}\nInvited email: ${validatedInvite!!.targetEmail}\nAccess is limited to this client's workspace."
                                     } else {
-                                        "Team Member: ${validatedInvite!!.targetName}\nEnrolling as field employee with GPS-verified clock in/out."
+                                        "Team Member: ${validatedInvite!!.targetName}\nInvited email: ${validatedInvite!!.targetEmail}\nSign in with this verified Google account to join the workspace."
                                     },
                                     color = Color.White,
                                     fontSize = 12.sp
@@ -286,7 +274,7 @@ fun JoinWithInviteScreen(
                 }
             }
 
-            // Step 2: Account Creation Form (unlocked once code is verified)
+            // Step 2: Link the invitation to the invited Firebase account.
             if (validatedInvite != null) {
                 val invite = validatedInvite!!
                 val isClient = invite.role.equals("CLIENT", ignoreCase = true)
@@ -302,7 +290,7 @@ fun JoinWithInviteScreen(
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
                         Text(
-                            text = "STEP 2: CREATE YOUR LOGIN CREDENTIALS",
+                            text = "STEP 2: SECURELY JOIN THE WORKSPACE",
                             color = LavenderPurpleLight,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -310,9 +298,9 @@ fun JoinWithInviteScreen(
                         )
                         Text(
                             text = if (isClient) {
-                                "Set up your credentials for ${invite.targetName}"
+                                "Your Google account email must match ${invite.targetEmail}."
                             } else {
-                                "Set up your personal employee login"
+                                "Use the invited Google account for ${invite.targetEmail}."
                             },
                             color = GunmetalTextMuted,
                             fontSize = 11.sp
@@ -341,80 +329,6 @@ fun JoinWithInviteScreen(
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it },
-                            label = { Text("Choose Username *") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Person, contentDescription = null, tint = LavenderPurple)
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("register_username_input"),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = RoyalPurple,
-                                unfocusedBorderColor = GunmetalBorder,
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White
-                            ),
-                            singleLine = true
-                        )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = { Text("Choose Password *") },
-                            leadingIcon = {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = LavenderPurple)
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                    Icon(
-                                        imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                        contentDescription = null,
-                                        tint = GunmetalTextMuted
-                                    )
-                                }
-                            },
-                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("register_password_input"),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = RoyalPurple,
-                                unfocusedBorderColor = GunmetalBorder,
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White
-                            ),
-                            singleLine = true
-                        )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        OutlinedTextField(
-                            value = confirmPassword,
-                            onValueChange = { confirmPassword = it },
-                            label = { Text("Confirm Password *") },
-                            leadingIcon = {
-                                Icon(Icons.Default.LockReset, contentDescription = null, tint = LavenderPurple)
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("register_confirm_password_input"),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = RoyalPurple,
-                                unfocusedBorderColor = GunmetalBorder,
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White
-                            ),
-                            singleLine = true
-                        )
-
                         if (registrationError != null) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
@@ -427,59 +341,30 @@ fun JoinWithInviteScreen(
 
                         Spacer(modifier = Modifier.height(18.dp))
 
-                        Button(
-                            onClick = {
+                        GoogleSignInButton(
+                            onAuthSuccess = { firebaseUser ->
                                 if (fullName.isBlank()) {
-                                    registrationError = "Please enter your name"
-                                    return@Button
-                                }
-                                if (username.isBlank() || username.length < 3) {
-                                    registrationError = "Username must be at least 3 characters"
-                                    return@Button
-                                }
-                                if (password.length < 4) {
-                                    registrationError = "Password must be at least 4 characters"
-                                    return@Button
-                                }
-                                if (password != confirmPassword) {
-                                    registrationError = "Passwords do not match"
-                                    return@Button
-                                }
-
-                                isRegistering = true
-                                registrationError = null
-                                onRegister(
-                                    invite.inviteCode,
-                                    username.trim(),
-                                    password.trim(),
-                                    fullName.trim()
-                                ) { result ->
-                                    isRegistering = false
-                                    result.onFailure { ex ->
-                                        registrationError = ex.localizedMessage ?: "Registration failed"
+                                    registrationError = "Please enter your name."
+                                } else {
+                                    isRegistering = true
+                                    registrationError = null
+                                    onRegister(invite.inviteCode, fullName.trim(), firebaseUser) { result ->
+                                        isRegistering = false
+                                        result.onFailure { ex ->
+                                            registrationError = ex.localizedMessage ?: "Registration failed"
+                                        }
                                     }
                                 }
                             },
+                            onAuthError = { message ->
+                                registrationError = message
+                                isRegistering = false
+                            },
+                            label = if (isClient) "Join Client Workspace" else "Join Employee Workspace",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("complete_registration_btn"),
-                            colors = ButtonDefaults.buttonColors(containerColor = BloodRed),
-                            shape = RoundedCornerShape(12.dp),
-                            enabled = !isRegistering && fullName.isNotBlank() && username.isNotBlank() && password.isNotBlank()
-                        ) {
-                            if (isRegistering) {
-                                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp))
-                            } else {
-                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isClient) "Activate & Open Client Dashboard" else "Complete Registration & Enter App",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
-                        }
+                                .testTag("complete_registration_btn")
+                        )
                     }
                 }
             }

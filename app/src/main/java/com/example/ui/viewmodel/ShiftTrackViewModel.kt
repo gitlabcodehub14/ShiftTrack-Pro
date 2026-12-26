@@ -6,10 +6,13 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.cloud.CloudClientRecord
+import com.example.data.cloud.CloudEmployeeRecord
 import com.example.data.cloud.CloudInvoiceRecord
 import com.example.data.cloud.CloudJobSite
 import com.example.data.cloud.CloudRateSettings
 import com.example.data.cloud.CloudShiftLog
+import com.example.data.cloud.CloudWorkspaceInvite
+import com.example.data.cloud.CloudWorkspaceMember
 import com.example.data.cloud.FirestoreCloudRepository
 import com.example.data.cloud.authStateFlow
 import com.example.data.dao.ShiftWithDetails
@@ -25,7 +28,9 @@ import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
+import androidx.room.withTransaction
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import android.content.ClipData
@@ -79,8 +84,23 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _firebaseUser = MutableStateFlow<FirebaseUser?>(null)
     val firebaseUser: StateFlow<FirebaseUser?> = _firebaseUser.asStateFlow()
+    private val _workspaceMember = MutableStateFlow<CloudWorkspaceMember?>(null)
+    val workspaceMember: StateFlow<CloudWorkspaceMember?> = _workspaceMember.asStateFlow()
+    private val _currentUser = MutableStateFlow<UserAccountEntity?>(null)
+    val currentUser: StateFlow<UserAccountEntity?> = _currentUser.asStateFlow()
+    private val _loginState = MutableStateFlow(LoginUiState())
+    val loginState: StateFlow<LoginUiState> = _loginState.asStateFlow()
 
     private val cloudSyncJobs = mutableListOf<Job>()
+
+    private fun reportCloudSyncFailure(record: String, result: Result<*>?) {
+        val error = result?.exceptionOrNull()
+        if (result == null || error != null) {
+            val reason = error?.localizedMessage ?: "Firebase is unavailable."
+            _exportNotification.value =
+                "$record could not be synchronized with the workspace: $reason"
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -94,10 +114,13 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             if (FirebaseApp.getApps(getApplication()).isEmpty()) return
             viewModelScope.launch {
                 Firebase.auth.authStateFlow().collect { user ->
-                    _firebaseUser.value = user
-                    cancelCloudListeners()
-                    if (user != null) {
-                        startAuthenticatedCloudListeners(user.uid)
+                    if (user?.uid != _firebaseUser.value?.uid) {
+                        val hadWorkspaceMember = _workspaceMember.value != null
+                        _firebaseUser.value = user
+                        cancelCloudListeners()
+                        _workspaceMember.value = null
+                        _currentUser.value = null
+                        if (hadWorkspaceMember) clearWorkspaceLocalData()
                     }
                 }
             }
@@ -111,14 +134,72 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         cloudSyncJobs.clear()
     }
 
-    private fun startAuthenticatedCloudListeners(uid: String) {
+    private fun clearWorkspaceLocalData() {
+        viewModelScope.launch {
+            database.withTransaction {
+                database.userDao().clearWorkspaceAccounts()
+                database.jobSiteDao().clearSites()
+                database.clientDao().clearClients()
+                database.shiftPhotoDao().clearPhotos()
+                database.shiftLogDao().clearShifts()
+                database.invoiceDao().clearInvoices()
+            }
+        }
+    }
+
+    private fun startAuthenticatedCloudListeners(
+        uid: String,
+        member: CloudWorkspaceMember? = null
+    ) {
         val cloud = cloudRepository ?: return
+        val isClient = member?.role == "CLIENT"
+        val isEmployee = member?.role == "EMPLOYEE"
+        val clientId = member?.localId?.takeIf { isClient }
+        val employeeId = member?.localId?.takeIf { isEmployee }
+
+        if (member != null) {
+            cloudSyncJobs += viewModelScope.launch {
+                cloud.observeWorkspaceMember(member.email)
+                    .catch { e -> Log.w("ShiftTrackVM", "Workspace membership listener stopped: ${e.message}") }
+                    .collect { current ->
+                        if (current == null ||
+                            current.authUid != member.authUid ||
+                            current.workspaceId != member.workspaceId ||
+                            current.role != member.role ||
+                            current.localId != member.localId
+                        ) {
+                            _exportNotification.value =
+                                "Workspace access was revoked. Sign in again if you receive a new invitation."
+                            logout()
+                        }
+                    }
+            }
+        }
 
         cloudSyncJobs += viewModelScope.launch {
+            var initialSnapshot = true
             cloud.observeRateSettings(uid)
                 .catch { e -> Log.w("ShiftTrackVM", "Rate listener stopped: ${e.message}") }
                 .collect { list ->
-                    val latest = list.firstOrNull()
+                    val latest = list.firstOrNull { it.id == FirestoreCloudRepository.DEFAULT_RATES_DOC_ID }
+                        ?: list.firstOrNull()
+                    if (member == null && initialSnapshot && latest == null) {
+                        val rates = _serviceRates.value
+                        cloud.saveRateSettings(
+                            CloudRateSettings(
+                                id = FirestoreCloudRepository.DEFAULT_RATES_DOC_ID,
+                                userId = uid,
+                                plumbingRate = rates["srv_plumbing"] ?: 85.0,
+                                electricalRate = rates["srv_electrical"] ?: 95.0,
+                                carpentryRate = rates["srv_carpentry"] ?: 80.0,
+                                exteriorRate = rates["srv_exterior"] ?: 75.0,
+                                dispatchFee = _baseDispatchFee.value
+                            )
+                        ).onFailure { error ->
+                            _exportNotification.value =
+                                "Could not initialize shared rates: ${error.localizedMessage}"
+                        }
+                    }
                     if (latest != null) {
                         ratesPrefs.edit()
                             .putFloat("rate_plumbing", latest.plumbingRate.toFloat())
@@ -136,14 +217,16 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         )
                         _baseDispatchFee.value = latest.dispatchFee
                     }
+                    initialSnapshot = false
                 }
         }
 
         cloudSyncJobs += viewModelScope.launch {
-            cloud.observeJobSites(uid)
+            var initialSnapshot = true
+            cloud.observeJobSites(uid, clientId)
                 .catch { e -> Log.w("ShiftTrackVM", "JobSite listener stopped: ${e.message}") }
                 .collect { remoteSites ->
-                    if (remoteSites.isEmpty()) {
+                    if (member == null && initialSnapshot && remoteSites.isEmpty()) {
                         allSites.value.forEach { site ->
                             cloud.upsertJobSite(
                                 CloudJobSite(
@@ -161,33 +244,38 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                                 )
                             )
                         }
-                    } else {
-                        val existingNames = allSites.value.map { it.name.lowercase() }.toSet()
-                        remoteSites.forEach { remote ->
-                            if (remote.name.lowercase() !in existingNames) {
-                                database.jobSiteDao().insertSite(
-                                    JobSiteEntity(
-                                        name = remote.name,
-                                        clientName = remote.clientName,
-                                        latitude = remote.latitude,
-                                        longitude = remote.longitude,
-                                        radiusMeters = remote.radiusMeters.toFloat(),
-                                        hourlyBillRate = remote.hourlyBillRate,
-                                        active = remote.active,
-                                        clientId = remote.clientLocalId
-                                    )
-                                )
+                    } else if (member != null || !initialSnapshot || remoteSites.isNotEmpty()) {
+                        val entities = remoteSites.map { remote ->
+                            JobSiteEntity(
+                                id = remote.localId,
+                                name = remote.name,
+                                clientName = remote.clientName,
+                                latitude = remote.latitude,
+                                longitude = remote.longitude,
+                                radiusMeters = remote.radiusMeters.toFloat(),
+                                hourlyBillRate = remote.hourlyBillRate,
+                                active = remote.active,
+                                clientId = remote.clientLocalId
+                            )
+                        }
+                        database.withTransaction {
+                            database.jobSiteDao().clearSites()
+                            entities.forEach { entity ->
+                                database.jobSiteDao().insertSite(entity)
                             }
                         }
                     }
+                    initialSnapshot = false
                 }
         }
 
-        cloudSyncJobs += viewModelScope.launch {
-            cloud.observeClients(uid)
+        if (!isEmployee) {
+            cloudSyncJobs += viewModelScope.launch {
+                var initialSnapshot = true
+                cloud.observeClients(uid, clientId)
                 .catch { e -> Log.w("ShiftTrackVM", "Client listener stopped: ${e.message}") }
                 .collect { remoteClients ->
-                    if (remoteClients.isEmpty()) {
+                    if (member == null && initialSnapshot && remoteClients.isEmpty()) {
                         allClients.value.forEach { client ->
                             cloud.upsertClientRecord(
                                 CloudClientRecord(
@@ -203,32 +291,160 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                                 )
                             )
                         }
+                    } else if (member != null || !initialSnapshot || remoteClients.isNotEmpty()) {
+                        val entities = remoteClients.map { remote ->
+                            ClientEntity(
+                                id = remote.localId,
+                                companyName = remote.companyName,
+                                contactPerson = remote.contactPerson,
+                                phone = remote.phone,
+                                email = remote.email,
+                                billingAddress = remote.billingAddress,
+                                notes = remote.notes
+                            )
+                        }
+                        database.withTransaction {
+                            database.clientDao().clearClients()
+                            entities.forEach { database.clientDao().insertClient(it) }
+                        }
                     }
+                    initialSnapshot = false
                 }
+            }
         }
 
         cloudSyncJobs += viewModelScope.launch {
-            cloud.observeShifts(uid)
+            if (member == null) {
+                var initialSnapshot = true
+                cloud.observeEmployees(uid)
+                    .catch { e -> Log.w("ShiftTrackVM", "Employee listener stopped: ${e.message}") }
+                    .collect { remoteEmployees ->
+                        if (initialSnapshot && remoteEmployees.isEmpty()) {
+                            allEmployees.value.forEach { employee ->
+                                cloud.upsertEmployeeRecord(employee.toCloudModel(uid))
+                            }
+                        } else if (!initialSnapshot || remoteEmployees.isNotEmpty()) {
+                            database.withTransaction {
+                                database.userDao().clearEmployees()
+                                remoteEmployees.forEach { remote ->
+                                    database.userDao().insertUser(
+                                        UserAccountEntity(
+                                            id = remote.localId,
+                                            username = remote.email.substringBefore("@")
+                                                .ifBlank { "employee_${remote.localId}" },
+                                            password = "",
+                                            displayName = remote.displayName,
+                                            role = "EMPLOYEE",
+                                            hourlyPayRate = remote.hourlyPayRate,
+                                            avatarColorHex = "#7C3AED",
+                                            phone = remote.phone,
+                                            email = remote.email
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        initialSnapshot = false
+                    }
+            } else if (isEmployee) {
+                cloud.observeEmployeeRecord(uid, member.localId)
+                    .catch { e -> Log.w("ShiftTrackVM", "Employee profile listener stopped: ${e.message}") }
+                    .collect { remote ->
+                        val user = _currentUser.value ?: return@collect
+                        if (remote != null) {
+                            val updated = user.copy(
+                                displayName = remote.displayName,
+                                email = remote.email,
+                                phone = remote.phone,
+                                hourlyPayRate = remote.hourlyPayRate
+                            )
+                            database.userDao().updateUser(updated)
+                            _currentUser.value = updated
+                        }
+                    }
+            }
+        }
+
+        cloudSyncJobs += viewModelScope.launch {
+            var initialSnapshot = true
+            cloud.observeShifts(uid, employeeId, clientId)
                 .catch { e -> Log.w("ShiftTrackVM", "Shift listener stopped: ${e.message}") }
                 .collect { remoteShifts ->
-                    if (remoteShifts.isEmpty()) {
+                    if (member == null && initialSnapshot && remoteShifts.isEmpty()) {
                         allShifts.value.forEach { detail ->
                             cloud.upsertShiftLog(detail.toCloudModel(uid))
                         }
+                    } else if (member != null || !initialSnapshot || remoteShifts.isNotEmpty()) {
+                        database.withTransaction {
+                            database.shiftLogDao().clearShifts()
+                            remoteShifts.forEach { remote ->
+                            val siteId = remote.jobSiteLocalId
+                                ?: allSites.value.firstOrNull { it.name == remote.siteName }?.id
+                                ?: 0L
+                            database.shiftLogDao().insertShift(
+                                ShiftLogEntity(
+                                    id = remote.localId,
+                                    employeeId = remote.employeeLocalId
+                                        ?: member?.localId
+                                        ?: allEmployees.value.firstOrNull { it.displayName == remote.employeeName }?.id
+                                        ?: 0L,
+                                    jobSiteId = siteId,
+                                    clockInTime = remote.clockInTime,
+                                    clockOutTime = remote.clockOutTime,
+                                    breakMinutes = remote.breakMinutes.toInt(),
+                                    submissionLat = remote.submissionLat,
+                                    submissionLng = remote.submissionLng,
+                                    distanceFromSiteMeters = remote.distanceFromSiteMeters.toFloat(),
+                                    isGeofenceVerified = remote.isGeofenceVerified,
+                                    workSummary = remote.workSummary,
+                                    status = remote.status,
+                                    verifiedBy = remote.verifiedBy,
+                                    adminNote = remote.adminNote
+                                )
+                            )
+                            }
+                        }
                     }
+                    initialSnapshot = false
                 }
         }
 
-        cloudSyncJobs += viewModelScope.launch {
-            cloud.observeInvoices(uid)
+        if (!isEmployee) {
+            cloudSyncJobs += viewModelScope.launch {
+                var initialSnapshot = true
+                cloud.observeInvoices(uid, clientId)
                 .catch { e -> Log.w("ShiftTrackVM", "Invoice listener stopped: ${e.message}") }
                 .collect { remoteInvoices ->
-                    if (remoteInvoices.isEmpty()) {
+                    if (member == null && initialSnapshot && remoteInvoices.isEmpty()) {
                         allInvoices.value.forEach { inv ->
                             cloud.upsertInvoiceRecord(inv.toCloudModel(uid))
                         }
+                    } else if (member != null || !initialSnapshot || remoteInvoices.isNotEmpty()) {
+                        database.withTransaction {
+                            database.invoiceDao().clearInvoices()
+                            remoteInvoices.forEach { remote ->
+                                database.invoiceDao().insertInvoice(
+                                    InvoiceEntity(
+                                        id = remote.localId,
+                                        invoiceNumber = remote.invoiceNumber,
+                                        clientName = remote.clientName,
+                                        jobSiteId = remote.jobSiteLocalId,
+                                        month = remote.month.toInt(),
+                                        year = remote.year.toInt(),
+                                        totalHours = remote.totalHours,
+                                        hourlyRate = remote.hourlyRate,
+                                        grossAmount = remote.grossAmount,
+                                        status = remote.status,
+                                        encryptedPayload = remote.encryptedPayload,
+                                        sha256Seal = remote.sha256Seal
+                                    )
+                                )
+                            }
+                        }
                     }
+                    initialSnapshot = false
                 }
+            }
         }
     }
 
@@ -246,6 +462,10 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             submissionLng = shift.submissionLng,
             distanceFromSiteMeters = shift.distanceFromSiteMeters.toDouble(),
             isGeofenceVerified = shift.isGeofenceVerified,
+            employeeLocalId = shift.employeeId,
+            employeeEmail = employee?.email.orEmpty(),
+            jobSiteLocalId = shift.jobSiteId,
+            clientLocalId = jobSite?.clientId,
             workSummary = shift.workSummary,
             status = shift.status,
             verifiedBy = shift.verifiedBy,
@@ -254,7 +474,19 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
-    private fun InvoiceEntity.toCloudModel(uid: String): CloudInvoiceRecord {
+    private fun UserAccountEntity.toCloudModel(uid: String): CloudEmployeeRecord {
+        return CloudEmployeeRecord(
+            id = "employee_$id",
+            userId = uid,
+            localId = id,
+            displayName = displayName,
+            email = email,
+            phone = phone,
+            hourlyPayRate = hourlyPayRate
+        )
+    }
+
+    private suspend fun InvoiceEntity.toCloudModel(uid: String): CloudInvoiceRecord {
         return CloudInvoiceRecord(
             id = "invoice_$id",
             userId = uid,
@@ -262,6 +494,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             invoiceNumber = invoiceNumber,
             clientName = clientName,
             jobSiteLocalId = jobSiteId,
+            clientLocalId = database.jobSiteDao().getSiteById(jobSiteId)?.clientId,
             month = month.toLong(),
             year = year.toLong(),
             totalHours = totalHours,
@@ -328,18 +561,12 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         exteriorRate = exterior,
                         dispatchFee = dispatchFee
                     )
-                )
+                )?.let { reportCloudSyncFailure("Service rates", it) }
             }
         }
     }
 
     // Current Session
-    private val _currentUser = MutableStateFlow<UserAccountEntity?>(null)
-    val currentUser: StateFlow<UserAccountEntity?> = _currentUser.asStateFlow()
-
-    private val _loginState = MutableStateFlow(LoginUiState())
-    val loginState: StateFlow<LoginUiState> = _loginState.asStateFlow()
-
     // Navigation & Tabs
     private val _adminTab = MutableStateFlow(AdminTab.OVERVIEW)
     val adminTab: StateFlow<AdminTab> = _adminTab.asStateFlow()
@@ -422,9 +649,18 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _loginState.value = LoginUiState(isLoading = true)
             val user = repository.login(username, pass)
-            if (user != null) {
+            if (user?.role == "ADMIN") {
                 _currentUser.value = user
                 _loginState.value = LoginUiState(isLoading = false)
+                if (_firebaseUser.value == null) {
+                    _exportNotification.value =
+                        "Live workspace sync is inactive. Sign in with the administrator Google account to enable it."
+                }
+            } else if (user != null) {
+                _loginState.value = LoginUiState(
+                    isLoading = false,
+                    errorMessage = "Employees and clients must join with their verified Google account and invitation code."
+                )
             } else {
                 _loginState.value = LoginUiState(
                     isLoading = false,
@@ -458,71 +694,136 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
     fun signInWithGoogleUser(firebaseUser: FirebaseUser) {
         viewModelScope.launch {
             _loginState.value = LoginUiState(isLoading = true)
-            repository.ensureBaseAdminAndSeedData()
-
-            val email = firebaseUser.email.orEmpty().trim()
-            val isVerifiedAdmin = firebaseUser.isEmailVerified &&
-                email.equals(FirestoreCloudRepository.ADMIN_EMAIL, ignoreCase = true)
-
-            val desiredRole = if (isVerifiedAdmin) "ADMIN" else "CLIENT"
-            cloudRepository?.ensureUserProfile(
-                displayNameOverride = firebaseUser.displayName,
-                requestedRole = desiredRole
-            )
-
-            // Also ensure rate settings exist for the signed-in user on initial login
-            val rates = _serviceRates.value
-            cloudRepository?.saveRateSettings(
-                CloudRateSettings(
-                    id = FirestoreCloudRepository.DEFAULT_RATES_DOC_ID,
-                    userId = firebaseUser.uid,
-                    plumbingRate = rates["srv_plumbing"] ?: 85.0,
-                    electricalRate = rates["srv_electrical"] ?: 95.0,
-                    carpentryRate = rates["srv_carpentry"] ?: 80.0,
-                    exteriorRate = rates["srv_exterior"] ?: 75.0,
-                    dispatchFee = _baseDispatchFee.value
-                )
-            )
-
-            val localAccount = if (isVerifiedAdmin) {
-                database.userDao().getUserByIdentifier(FirestoreCloudRepository.ADMIN_EMAIL)
-                    ?: database.userDao().getUserByUsername("ryan_admin")
-            } else if (email.isNotBlank()) {
-                database.userDao().getUserByIdentifier(email)
-            } else {
-                null
-            }
-
-            val resolvedUser = if (localAccount != null) {
-                localAccount
-            } else {
-                val displayName = firebaseUser.displayName?.takeIf { it.isNotBlank() }
-                    ?: email.substringBefore("@").ifBlank { "Google Client" }
-                val baseUsername = (email.substringBefore("@").ifBlank { "google_${firebaseUser.uid.take(6)}" })
-                    .lowercase().replace(Regex("[^a-z0-9_]"), "_")
-                val uniqueUsername = if (database.userDao().getUserByUsername(baseUsername) == null) {
-                    baseUsername
+            try {
+                val email = firebaseUser.email.orEmpty().trim().lowercase()
+                val isVerifiedAdmin = firebaseUser.isEmailVerified &&
+                    email.equals(FirestoreCloudRepository.ADMIN_EMAIL, ignoreCase = true)
+                val cloud = cloudRepository
+                    ?: throw IllegalStateException("Firebase is not configured for workspace sign-in.")
+                val member = if (isVerifiedAdmin) {
+                    null
                 } else {
-                    "${baseUsername}_${firebaseUser.uid.take(4)}"
+                    if (!firebaseUser.isEmailVerified) {
+                        throw IllegalStateException("Use a verified Google account to join this workspace.")
+                    }
+                    cloud.getWorkspaceMember(email).getOrThrow()
+                        ?: throw IllegalStateException("This account has no active workspace invitation.")
                 }
-                val newClient = UserAccountEntity(
-                    username = uniqueUsername,
+                val user = createAuthenticatedWorkspaceSession(firebaseUser, member)
+                _currentUser.value = user
+                _loginState.value = LoginUiState(isLoading = false)
+                _exportNotification.value = "Live workspace sync active for ${user.displayName}."
+            } catch (e: Exception) {
+                _loginState.value = LoginUiState(
+                    isLoading = false,
+                    errorMessage = e.localizedMessage ?: "Firebase sign-in could not be completed."
+                )
+            }
+        }
+    }
+
+    private suspend fun createAuthenticatedWorkspaceSession(
+        firebaseUser: FirebaseUser,
+        member: CloudWorkspaceMember?
+    ): UserAccountEntity {
+        val cloud = cloudRepository
+            ?: throw IllegalStateException("Firebase is not configured for workspace sign-in.")
+        val email = firebaseUser.email.orEmpty().trim().lowercase()
+        val isAdmin = member == null &&
+            firebaseUser.isEmailVerified &&
+            email.equals(FirestoreCloudRepository.ADMIN_EMAIL, ignoreCase = true)
+        if (!isAdmin && member == null) {
+            throw IllegalStateException("This Firebase account is not linked to a workspace.")
+        }
+        val role = member?.role ?: "ADMIN"
+        cloud.ensureUserProfile(
+            displayNameOverride = firebaseUser.displayName,
+            requestedRole = role
+        ).getOrThrow()
+
+        val user = if (isAdmin) {
+            repository.ensureBaseAdminAndSeedData()
+            val admin = database.userDao().getUserByIdentifier(FirestoreCloudRepository.ADMIN_EMAIL)
+                ?: database.userDao().getUserByUsername("ryan_admin")
+                ?: throw IllegalStateException("Administrator profile is not available locally.")
+            admin
+        } else {
+            checkNotNull(member)
+            if (member.authUid != firebaseUser.uid || member.email != email) {
+                throw IllegalStateException("The workspace membership does not match this Firebase account.")
+            }
+            val workspaceId = member.workspaceId
+            val roleName = member.role.uppercase()
+            if (roleName !in listOf("EMPLOYEE", "CLIENT")) {
+                throw IllegalStateException("Workspace invitation has an invalid role.")
+            }
+            val employeeRecord = if (roleName == "EMPLOYEE") {
+                cloud.getEmployeeRecord(workspaceId, member.localId).getOrThrow()
+                    ?: throw IllegalStateException("The invited employee profile is no longer active.")
+            } else null
+
+            database.withTransaction {
+                database.userDao().clearWorkspaceAccounts()
+                database.jobSiteDao().clearSites()
+                database.clientDao().clearClients()
+                database.shiftPhotoDao().clearPhotos()
+                database.shiftLogDao().clearShifts()
+                database.invoiceDao().clearInvoices()
+                val username = email.substringBefore("@")
+                    .lowercase().replace(Regex("[^a-z0-9_]"), "_")
+                    .ifBlank { "workspace_user" }
+                val account = UserAccountEntity(
+                    username = username,
                     password = "",
-                    displayName = displayName,
-                    role = desiredRole,
-                    hourlyPayRate = 0.0,
-                    avatarColorHex = if (isVerifiedAdmin) "#881337" else "#6D28D9",
-                    phone = "",
+                    displayName = employeeRecord?.displayName
+                        ?: member.displayName.ifBlank { firebaseUser.displayName.orEmpty() },
+                    role = roleName,
+                    hourlyPayRate = employeeRecord?.hourlyPayRate ?: 0.0,
+                    avatarColorHex = if (roleName == "CLIENT") "#6D28D9" else "#2563EB",
+                    phone = employeeRecord?.phone.orEmpty(),
                     email = email,
+                    clientId = member.localId.takeIf { roleName == "CLIENT" },
                     mustChangePassword = false
                 )
-                val insertedId = database.userDao().insertUser(newClient)
-                newClient.copy(id = insertedId)
+                val localId = database.userDao().insertUser(account)
+                account.copy(id = localId)
             }
+        }
 
-            _currentUser.value = resolvedUser
-            _loginState.value = LoginUiState(isLoading = false)
-            _exportNotification.value = "Google Cloud Sync active for ${resolvedUser.displayName}."
+        _firebaseUser.value = firebaseUser
+        _workspaceMember.value = member
+        cancelCloudListeners()
+        startAuthenticatedCloudListeners(member?.workspaceId ?: firebaseUser.uid, member)
+        return user
+    }
+
+    fun registerWithInvite(
+        code: String,
+        displayName: String,
+        firebaseUser: FirebaseUser,
+        onComplete: (Result<UserAccountEntity>) -> Unit
+    ) {
+        viewModelScope.launch {
+            _loginState.value = LoginUiState(isLoading = true)
+            try {
+                val cloud = cloudRepository
+                    ?: throw IllegalStateException("Firebase is not configured for workspace registration.")
+                val member = cloud.redeemWorkspaceInvite(code, firebaseUser).getOrThrow()
+                cloud.ensureUserProfile(
+                    displayNameOverride = displayName.ifBlank { firebaseUser.displayName.orEmpty() },
+                    requestedRole = member.role
+                ).getOrThrow()
+                val user = createAuthenticatedWorkspaceSession(firebaseUser, member)
+                _currentUser.value = user
+                _loginState.value = LoginUiState(isLoading = false)
+                onComplete(Result.success(user))
+            } catch (e: Exception) {
+                _loginState.value = LoginUiState(
+                    isLoading = false,
+                    errorMessage = e.localizedMessage ?: "Workspace registration failed."
+                )
+                onComplete(Result.failure(e))
+            }
         }
     }
 
@@ -546,6 +847,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun logout() {
+        val hadWorkspaceMember = _workspaceMember.value != null
         cancelCloudListeners()
         try {
             if (FirebaseApp.getApps(getApplication()).isNotEmpty()) {
@@ -554,6 +856,8 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         } catch (_: Exception) {
         }
         _currentUser.value = null
+        _workspaceMember.value = null
+        if (hadWorkspaceMember) clearWorkspaceLocalData()
         _selectedShiftDetail.value = null
         _photoLightboxUri.value = null
         _isVaultUnlocked.value = false
@@ -729,7 +1033,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             )
 
             val result = repository.submitShiftReport(
-                employeeId = user.id,
+                employeeId = _workspaceMember.value?.localId?.takeIf { user.role == "EMPLOYEE" } ?: user.id,
                 employeeName = user.displayName,
                 siteId = site.id,
                 clockInTime = clockIn,
@@ -748,13 +1052,16 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                 _stagedPhotos.value = emptyList()
                 val uid = _firebaseUser.value?.uid
                 if (uid != null) {
-                    cloudRepository?.upsertShiftLog(
+                    val member = _workspaceMember.value
+                    val workspaceId = member?.workspaceId ?: uid
+                    val siteDetails = database.jobSiteDao().getSiteById(site.id)
+                    val cloudSync = cloudRepository?.upsertShiftLog(
                         CloudShiftLog(
                             id = "shift_$shiftId",
-                            userId = uid,
+                            userId = workspaceId,
                             localId = shiftId,
                             employeeName = user.displayName,
-                            siteName = site.name,
+                            siteName = siteDetails?.name ?: "Job Site",
                             clockInTime = clockIn,
                             clockOutTime = clockOut,
                             breakMinutes = breakMinutes.toLong(),
@@ -762,11 +1069,24 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                             submissionLng = lng,
                             distanceFromSiteMeters = computedAudit.distanceMeters.toDouble(),
                             isGeofenceVerified = computedAudit.isInside,
+                            employeeLocalId = member?.localId ?: user.id,
+                            employeeEmail = user.email,
+                            jobSiteLocalId = siteDetails?.id ?: siteId,
+                            clientLocalId = siteDetails?.clientId,
                             workSummary = workSummary,
                             status = "PENDING",
                             photoCount = photoCount.toLong()
-                        )
+                        ),
+                        targetUserId = workspaceId,
+                        createOnly = true
                     )
+                    cloudSync?.onFailure { error ->
+                        _fieldSubmissionError.value =
+                            "Shift saved on this device, but cloud sync failed: ${error.localizedMessage}"
+                    } ?: run {
+                        _fieldSubmissionError.value =
+                            "Shift saved on this device, but live workspace sync is unavailable."
+                    }
                 }
             }.onFailure { ex ->
                 _fieldSubmissionError.value = ex.localizedMessage ?: "Shift submission blocked."
@@ -782,7 +1102,10 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
                 database.shiftLogDao().getShiftById(shiftId)?.let { detail ->
-                    cloudRepository?.upsertShiftLog(detail.toCloudModel(uid))
+                    reportCloudSyncFailure(
+                        "Shift verification",
+                        cloudRepository?.upsertShiftLog(detail.toCloudModel(uid))
+                    )
                 }
             }
         }
@@ -863,7 +1186,10 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                 _exportNotification.value = "Encrypted Invoice #${inv.invoiceNumber} generated! AES-256 seal: ${inv.sha256Seal}"
                 val uid = _firebaseUser.value?.uid
                 if (uid != null) {
-                    cloudRepository?.upsertInvoiceRecord(inv.toCloudModel(uid))
+                    reportCloudSyncFailure(
+                        "Invoice",
+                        cloudRepository?.upsertInvoiceRecord(inv.toCloudModel(uid))
+                    )
                 }
             }.onFailure { ex ->
                 _exportNotification.value = "Failed: ${ex.localizedMessage}"
@@ -958,7 +1284,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             _exportNotification.value = "Worksite '$name' added successfully."
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
-                cloudRepository?.upsertJobSite(
+                val result = cloudRepository?.upsertJobSite(
                     CloudJobSite(
                         id = "site_$id",
                         userId = uid,
@@ -973,6 +1299,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         clientLocalId = clientId
                     )
                 )
+                reportCloudSyncFailure("Worksite", result)
             }
         }
     }
@@ -983,7 +1310,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             _exportNotification.value = "Worksite '${site.name}' updated."
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
-                cloudRepository?.upsertJobSite(
+                val result = cloudRepository?.upsertJobSite(
                     CloudJobSite(
                         id = "site_${site.id}",
                         userId = uid,
@@ -998,34 +1325,85 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         clientLocalId = site.clientId
                     )
                 )
+                reportCloudSyncFailure("Worksite", result)
             }
         }
     }
 
     fun deleteJobSite(site: JobSiteEntity) {
         viewModelScope.launch {
+            val workspaceId = _workspaceMember.value?.workspaceId ?: _firebaseUser.value?.uid
+            if (workspaceId != null) {
+                val result = cloudRepository?.deleteJobSite("site_${site.id}", workspaceId)
+                if (result == null || result.isFailure) {
+                    reportCloudSyncFailure("Worksite deletion", result)
+                    return@launch
+                }
+            }
             repository.deleteJobSite(site)
             _exportNotification.value = "Worksite '${site.name}' deleted."
         }
     }
 
     // Employee CRUD
-    fun addEmployee(
-        displayName: String,
-        username: String,
-        password: String,
-        phone: String,
-        email: String,
-        hourlyPayRate: Double
-    ) {
+    fun addEmployee(displayName: String, phone: String, email: String, hourlyPayRate: Double) {
         viewModelScope.launch {
-            repository.addEmployee(displayName, username, password, phone, email, hourlyPayRate)
+            val normalizedEmail = email.trim().lowercase()
+            if (!normalizedEmail.contains("@")) {
+                _exportNotification.value = "Enter the employee's Google account email."
+                return@launch
+            }
+            val employeeId = repository.addEmployee(displayName, phone, normalizedEmail, hourlyPayRate)
             _exportNotification.value = "Employee $displayName enrolled successfully."
+            val uid = _firebaseUser.value?.uid
+            if (uid != null) {
+                val result = cloudRepository?.upsertEmployeeRecord(
+                    CloudEmployeeRecord(
+                        id = "employee_$employeeId",
+                        userId = uid,
+                        localId = employeeId,
+                        displayName = displayName.trim(),
+                        email = email.trim(),
+                        phone = phone.trim(),
+                        hourlyPayRate = hourlyPayRate
+                    )
+                )
+                reportCloudSyncFailure("Employee profile", result)
+            }
         }
     }
 
     fun updateEmployee(employee: UserAccountEntity) {
         viewModelScope.launch {
+            val previous = database.userDao().getUserById(employee.id)
+            val uid = _firebaseUser.value?.uid
+            if (uid != null) {
+                if (previous != null && !previous.email.equals(employee.email, ignoreCase = true)) {
+                    val cloud = cloudRepository
+                    if (cloud != null) {
+                        val invitesResult = cloud.deleteWorkspaceInvites(uid, employee.id)
+                        if (invitesResult.isFailure) {
+                            reportCloudSyncFailure("Employee invitation revocation", invitesResult)
+                            return@launch
+                        }
+                        if (previous.email.isNotBlank()) {
+                            val memberResult = cloud.deleteWorkspaceMember(previous.email)
+                            if (memberResult.isFailure) {
+                                reportCloudSyncFailure("Employee access revocation", memberResult)
+                                return@launch
+                            }
+                        }
+                    } else {
+                        reportCloudSyncFailure("Employee profile", null)
+                        return@launch
+                    }
+                }
+                val result = cloudRepository?.upsertEmployeeRecord(employee.toCloudModel(uid))
+                if (result == null || result.isFailure) {
+                    reportCloudSyncFailure("Employee profile", result)
+                    return@launch
+                }
+            }
             repository.updateEmployee(employee)
             _exportNotification.value = "Updated ${employee.displayName}: Pay rate set to $${"%.2f".format(employee.hourlyPayRate)}/hr"
         }
@@ -1033,6 +1411,32 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
 
     fun deleteEmployee(employee: UserAccountEntity) {
         viewModelScope.launch {
+            val uid = _firebaseUser.value?.uid
+            if (uid != null) {
+                val cloud = cloudRepository
+                if (cloud != null) {
+                    val inviteResult = cloud.deleteWorkspaceInvites(uid, employee.id)
+                    if (inviteResult.isFailure) {
+                        reportCloudSyncFailure("Employee invite revocation", inviteResult)
+                        return@launch
+                    }
+                    val employeeResult = cloud.deleteEmployeeRecord("employee_${employee.id}", uid)
+                    if (employeeResult.isFailure) {
+                        reportCloudSyncFailure("Employee deletion", employeeResult)
+                        return@launch
+                    }
+                    if (employee.email.isNotBlank()) {
+                        val memberResult = cloud.deleteWorkspaceMember(employee.email)
+                        if (memberResult.isFailure) {
+                            reportCloudSyncFailure("Employee access revocation", memberResult)
+                            return@launch
+                        }
+                    }
+                } else {
+                    reportCloudSyncFailure("Employee deletion", null)
+                    return@launch
+                }
+            }
             repository.deleteEmployee(employee)
             _exportNotification.value = "Employee ${employee.displayName} removed."
         }
@@ -1045,8 +1449,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         phone: String,
         email: String,
         billingAddress: String,
-        notes: String,
-        defaultPassword: String = "ShiftTrack2026!"
+        notes: String
     ) {
         viewModelScope.launch {
             val clientEntity = ClientEntity(
@@ -1057,14 +1460,11 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                 billingAddress = billingAddress.trim(),
                 notes = notes.trim()
             )
-            val id = repository.addClient(
-                clientEntity,
-                defaultPassword = defaultPassword.trim().ifBlank { "ShiftTrack2026!" }
-            )
-            _exportNotification.value = "Client '$companyName' enrolled. Login credentials configured for '$email'."
+            val id = repository.addClient(clientEntity)
+            _exportNotification.value = "Client '$companyName' enrolled. Create an invitation for $email to enable workspace access."
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
-                cloudRepository?.upsertClientRecord(
+                val result = cloudRepository?.upsertClientRecord(
                     CloudClientRecord(
                         id = "client_$id",
                         userId = uid,
@@ -1077,6 +1477,7 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         notes = clientEntity.notes
                     )
                 )
+                reportCloudSyncFailure("Client profile", result)
             }
         }
     }
@@ -1093,55 +1494,31 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun shareClientCredentials(
-        context: Context,
-        companyName: String,
-        email: String,
-        temporaryPassword: String
-    ) {
-        val shareTitle = "ShiftTrack Pro Client Portal Access - $companyName"
-        val shareBody = """
-            🏢 ShiftTrack Pro - Corporate Client Portal Access
-            Welcome, $companyName!
-            
-            Your secure client portal has been provisioned. Access verified billed hours, invoice downloads, and patrol audit photos directly from your phone.
-            
-            📲 App Download Link:
-            https://ais-pre-zihqp7ckqsqbbkjhcchjw5-369890143885.us-east1.run.app
-            
-            🔑 Your Initial Login Credentials:
-            • Login Email: $email
-            • Temporary Password: $temporaryPassword
-            
-            🔒 Security Requirement:
-            Upon first login, the app will prompt you to set your own personal password to activate your account.
-        """.trimIndent()
-
-        try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("ShiftTrack Client Credentials", "Email: $email\nPassword: $temporaryPassword")
-            clipboard.setPrimaryClip(clip)
-            Toast.makeText(context, "Client credentials copied to clipboard!", Toast.LENGTH_SHORT).show()
-        } catch (_: Exception) {}
-
-        val sendIntent = Intent().apply {
-            action = Intent.ACTION_SEND
-            putExtra(Intent.EXTRA_TITLE, shareTitle)
-            putExtra(Intent.EXTRA_SUBJECT, shareTitle)
-            putExtra(Intent.EXTRA_TEXT, shareBody)
-            type = "text/plain"
-        }
-        val shareChooser = Intent.createChooser(sendIntent, "Send Client Portal Credentials")
-        context.startActivity(shareChooser)
-    }
-
     fun updateClient(client: ClientEntity) {
         viewModelScope.launch {
-            repository.updateClient(client)
-            _exportNotification.value = "Client '${client.companyName}' updated."
+            val previous = database.clientDao().getClientById(client.id)
+            val previousEmail = previous?.email.orEmpty()
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
-                cloudRepository?.upsertClientRecord(
+                if (previousEmail.isNotBlank() && !previousEmail.equals(client.email, ignoreCase = true)) {
+                    val cloud = cloudRepository
+                    if (cloud != null) {
+                        val invitesResult = cloud.deleteWorkspaceInvites(uid, client.id)
+                        if (invitesResult.isFailure) {
+                            reportCloudSyncFailure("Client invitation revocation", invitesResult)
+                            return@launch
+                        }
+                        val memberResult = cloud.deleteWorkspaceMember(previousEmail)
+                        if (memberResult.isFailure) {
+                            reportCloudSyncFailure("Client access revocation", memberResult)
+                            return@launch
+                        }
+                    } else {
+                        reportCloudSyncFailure("Client profile", null)
+                        return@launch
+                    }
+                }
+                val result = cloudRepository?.upsertClientRecord(
                     CloudClientRecord(
                         id = "client_${client.id}",
                         userId = uid,
@@ -1154,12 +1531,44 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
                         notes = client.notes
                     )
                 )
+                if (result == null || result.isFailure) {
+                    reportCloudSyncFailure("Client profile", result)
+                    return@launch
+                }
             }
+            repository.updateClient(client)
+            _exportNotification.value = "Client '${client.companyName}' updated."
         }
     }
 
     fun deleteClient(client: ClientEntity) {
         viewModelScope.launch {
+            val uid = _firebaseUser.value?.uid
+            if (uid != null) {
+                val cloud = cloudRepository
+                if (cloud != null) {
+                    val inviteResult = cloud.deleteWorkspaceInvites(uid, client.id)
+                    if (inviteResult.isFailure) {
+                        reportCloudSyncFailure("Client invite revocation", inviteResult)
+                        return@launch
+                    }
+                    val clientResult = cloud.deleteClientRecord("client_${client.id}", uid)
+                    if (clientResult.isFailure) {
+                        reportCloudSyncFailure("Client deletion", clientResult)
+                        return@launch
+                    }
+                    if (client.email.isNotBlank()) {
+                        val memberResult = cloud.deleteWorkspaceMember(client.email)
+                        if (memberResult.isFailure) {
+                            reportCloudSyncFailure("Client access revocation", memberResult)
+                            return@launch
+                        }
+                    }
+                } else {
+                    reportCloudSyncFailure("Client deletion", null)
+                    return@launch
+                }
+            }
             repository.deleteClient(client)
             _exportNotification.value = "Client '${client.companyName}' removed."
         }
@@ -1171,17 +1580,68 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
 
     fun generateEmployeeInvite(targetName: String, email: String, onDone: (InviteTokenEntity) -> Unit) {
         viewModelScope.launch {
-            val invite = repository.createEmployeeInvite(targetName, email)
-            _exportNotification.value = "Invite code ${invite.inviteCode} generated for $targetName"
-            onDone(invite)
+            try {
+                val normalizedEmail = email.trim().lowercase()
+                require(normalizedEmail.contains("@")) { "Enter the employee's email to create an invitation." }
+                val employee = allEmployees.value.firstOrNull { it.email.equals(normalizedEmail, ignoreCase = true) }
+                    ?: throw IllegalStateException("Add this employee and email address before inviting them.")
+                val uid = _firebaseUser.value?.uid
+                    ?: throw IllegalStateException("The administrator must sign in with Google before creating workspace invitations.")
+                val cloud = cloudRepository
+                    ?: throw IllegalStateException("Cloud invitation service is unavailable.")
+                val invite = repository.createEmployeeInvite(employee.id, targetName, normalizedEmail)
+                cloud.createWorkspaceInvite(
+                    CloudWorkspaceInvite(
+                        id = invite.inviteCode,
+                        workspaceId = uid,
+                        role = "EMPLOYEE",
+                        localId = employee.id,
+                        targetName = targetName,
+                        email = normalizedEmail
+                    )
+                ).getOrThrow()
+                _exportNotification.value = "Secure invite ${invite.inviteCode} generated for $targetName."
+                onDone(invite)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _exportNotification.value = e.localizedMessage ?: "Could not create the employee invitation."
+            }
         }
     }
 
     fun generateClientInvite(clientId: Long, companyName: String, email: String, onDone: (InviteTokenEntity) -> Unit) {
         viewModelScope.launch {
-            val invite = repository.createClientInvite(clientId, companyName, email)
-            _exportNotification.value = "Client Portal invite ${invite.inviteCode} generated for $companyName"
-            onDone(invite)
+            try {
+                val normalizedEmail = email.trim().lowercase()
+                require(normalizedEmail.contains("@")) { "Enter the client's email to create an invitation." }
+                val client = database.clientDao().getClientById(clientId)
+                    ?: throw IllegalStateException("This client no longer exists.")
+                require(client.email.equals(normalizedEmail, ignoreCase = true)) {
+                    "Update the client's email address before creating an invitation."
+                }
+                val uid = _firebaseUser.value?.uid
+                    ?: throw IllegalStateException("The administrator must sign in with Google before creating workspace invitations.")
+                val cloud = cloudRepository
+                    ?: throw IllegalStateException("Cloud invitation service is unavailable.")
+                val invite = repository.createClientInvite(clientId, companyName, normalizedEmail)
+                cloud.createWorkspaceInvite(
+                    CloudWorkspaceInvite(
+                        id = invite.inviteCode,
+                        workspaceId = uid,
+                        role = "CLIENT",
+                        localId = clientId,
+                        targetName = companyName,
+                        email = normalizedEmail
+                    )
+                ).getOrThrow()
+                _exportNotification.value = "Secure client invite ${invite.inviteCode} generated for $companyName."
+                onDone(invite)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _exportNotification.value = e.localizedMessage ?: "Could not create the client invitation."
+            }
         }
     }
 
@@ -1247,31 +1707,32 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
 
     fun validateInviteCode(code: String, onResult: (InviteTokenEntity?, String?) -> Unit) {
         viewModelScope.launch {
-            val invite = repository.getInviteByCode(code)
-            if (invite == null) {
-                onResult(null, "Invite code not found. Please verify the code and try again.")
-            } else if (invite.isUsed) {
-                onResult(null, "This invite code has already been redeemed.")
-            } else {
-                onResult(invite, null)
+            try {
+                val invite = cloudRepository?.getWorkspaceInvite(code.trim().uppercase())?.getOrThrow()
+                if (invite == null) {
+                    onResult(null, "Invite code not found. Please verify the code.")
+                } else if (!invite.usedBy.isNullOrBlank()) {
+                    onResult(null, "This invitation has already been redeemed.")
+                } else if (invite.expiresAt?.toDate()?.before(java.util.Date()) == true) {
+                    onResult(null, "This invitation has expired. Ask your administrator for a new one.")
+                } else if (invite.email.isBlank()) {
+                    onResult(null, "This invitation is missing its invited email. Ask your administrator to create a new one.")
+                } else {
+                    onResult(
+                        InviteTokenEntity(
+                            inviteCode = invite.id,
+                            role = invite.role,
+                            targetId = invite.localId,
+                            targetName = invite.targetName,
+                            targetEmail = invite.email,
+                            isUsed = false
+                        ),
+                        null
+                    )
+                }
+            } catch (e: Exception) {
+                onResult(null, e.localizedMessage ?: "Could not validate the invitation.")
             }
-        }
-    }
-
-    fun registerWithInvite(
-        code: String,
-        username: String,
-        pass: String,
-        displayName: String,
-        onComplete: (Result<UserAccountEntity>) -> Unit
-    ) {
-        viewModelScope.launch {
-            val result = repository.registerWithInvite(code, username, pass, displayName)
-            result.onSuccess { user ->
-                _currentUser.value = user
-                _loginState.value = LoginUiState(isLoading = false)
-            }
-            onComplete(result)
         }
     }
 
@@ -1282,7 +1743,13 @@ class ShiftTrackViewModel(application: Application) : AndroidViewModel(applicati
             val uid = _firebaseUser.value?.uid
             if (uid != null) {
                 database.invoiceDao().getInvoiceById(invoiceId)?.let { inv ->
-                    cloudRepository?.upsertInvoiceRecord(inv.toCloudModel(uid))
+                    reportCloudSyncFailure(
+                        "Invoice payment status",
+                        cloudRepository?.upsertInvoiceRecord(
+                            inv.toCloudModel(_workspaceMember.value?.workspaceId ?: uid),
+                            targetUserId = _workspaceMember.value?.workspaceId ?: uid
+                        )
+                    )
                 }
             }
         }

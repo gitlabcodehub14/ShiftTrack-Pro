@@ -58,6 +58,12 @@ interface UserDao {
     @Query("SELECT COUNT(*) FROM user_accounts")
     fun getTotalUserCount(): Flow<Int>
 
+    @Query("DELETE FROM user_accounts WHERE role IN ('EMPLOYEE', 'CLIENT')")
+    suspend fun clearWorkspaceAccounts()
+
+    @Query("DELETE FROM user_accounts WHERE role = 'EMPLOYEE'")
+    suspend fun clearEmployees()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertUser(user: UserAccountEntity): Long
 
@@ -82,6 +88,9 @@ interface JobSiteDao {
     @Query("SELECT * FROM job_sites WHERE id = :id LIMIT 1")
     suspend fun getSiteById(id: Long): JobSiteEntity?
 
+    @Query("DELETE FROM job_sites")
+    suspend fun clearSites()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSite(site: JobSiteEntity): Long
 
@@ -102,6 +111,9 @@ interface ClientDao {
 
     @Query("SELECT * FROM clients WHERE id = :id LIMIT 1")
     suspend fun getClientById(id: Long): ClientEntity?
+
+    @Query("DELETE FROM clients")
+    suspend fun clearClients()
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertClient(client: ClientEntity): Long
@@ -131,6 +143,9 @@ interface ShiftLogDao {
     @Query("SELECT * FROM shift_logs WHERE id = :id LIMIT 1")
     suspend fun getShiftById(id: Long): ShiftWithDetails?
 
+    @Query("DELETE FROM shift_logs")
+    suspend fun clearShifts()
+
     @Transaction
     @Query("SELECT * FROM shift_logs WHERE clockInTime >= :startTime AND clockInTime <= :endTime AND status = 'APPROVED' ORDER BY clockInTime ASC")
     suspend fun getApprovedShiftsBetween(startTime: Long, endTime: Long): List<ShiftWithDetails>
@@ -159,6 +174,9 @@ interface ShiftPhotoDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPhotos(photos: List<ShiftPhotoEntity>)
+
+    @Query("DELETE FROM shift_photos")
+    suspend fun clearPhotos()
 }
 
 @Dao
@@ -169,6 +187,8 @@ interface InvoiceDao {
     @Query("SELECT * FROM invoices WHERE id = :id LIMIT 1")
     suspend fun getInvoiceById(id: Long): InvoiceEntity?
 
+    @Query("DELETE FROM invoices")
+    suspend fun clearInvoices()
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertInvoice(invoice: InvoiceEntity): Long
 

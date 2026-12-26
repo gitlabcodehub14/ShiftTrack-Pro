@@ -79,15 +79,14 @@ fun AdminDashboardScreen(
     onAddNewSite: (String, String, Double, Double, Float, Double, Long?) -> Unit,
     onUpdateSite: (JobSiteEntity) -> Unit,
     onDeleteSite: (JobSiteEntity) -> Unit,
-    onAddNewEmployee: (String, String, String, String, String, Double) -> Unit,
+    onAddNewEmployee: (String, String, String, Double) -> Unit,
     onUpdateEmployee: (UserAccountEntity) -> Unit,
     onDeleteEmployee: (UserAccountEntity) -> Unit,
-    onAddNewClient: (String, String, String, String, String, String, String) -> Unit,
+    onAddNewClient: (String, String, String, String, String, String) -> Unit,
     onUpdateClient: (ClientEntity) -> Unit,
     onDeleteClient: (ClientEntity) -> Unit,
     onShareEmployeeInvite: (String, String) -> Unit,
     onShareClientInvite: (Long, String, String) -> Unit,
-    onShareClientCredentials: ((String, String, String) -> Unit)? = null,
     serviceRates: Map<String, Double> = emptyMap(),
     baseDispatchFee: Double = 45.0,
     onUpdateServiceRates: ((Double, Double, Double, Double, Double) -> Unit)? = null,
@@ -306,8 +305,6 @@ fun AdminDashboardScreen(
     // Add Employee Dialog
     if (showAddEmployeeDialog) {
         var empName by remember { mutableStateOf("") }
-        var empUsername by remember { mutableStateOf("") }
-        var empPassword by remember { mutableStateOf("") }
         var empPhone by remember { mutableStateOf("") }
         var empEmail by remember { mutableStateOf("") }
         var empRateStr by remember { mutableStateOf("35.0") }
@@ -333,22 +330,6 @@ fun AdminDashboardScreen(
                         singleLine = true
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = empUsername,
-                        onValueChange = { empUsername = it },
-                        label = { Text("Login Username *") },
-                        modifier = Modifier.fillMaxWidth().testTag("add_emp_username"),
-                        singleLine = true
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = empPassword,
-                        onValueChange = { empPassword = it },
-                        label = { Text("Initial Password *") },
-                        modifier = Modifier.fillMaxWidth().testTag("add_emp_password"),
-                        singleLine = true
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = empRateStr,
@@ -370,9 +351,14 @@ fun AdminDashboardScreen(
                     OutlinedTextField(
                         value = empEmail,
                         onValueChange = { empEmail = it },
-                        label = { Text("Email Address") },
+                        label = { Text("Google Account Email *") },
                         modifier = Modifier.fillMaxWidth().testTag("add_emp_email"),
                         singleLine = true
+                    )
+                    Text(
+                        "Employees join with a verified Google account using an invitation code.",
+                        color = GunmetalTextMuted,
+                        fontSize = 10.sp
                     )
 
                     if (errorMsg != null) {
@@ -387,11 +373,11 @@ fun AdminDashboardScreen(
                         }
                         Button(
                             onClick = {
-                                if (empName.isBlank() || empUsername.isBlank() || empPassword.isBlank()) {
-                                    errorMsg = "Please fill in Name, Username, and Password."
+                                if (empName.isBlank() || !empEmail.contains("@")) {
+                                    errorMsg = "Please enter a name and valid Google account email."
                                 } else {
                                     val rate = empRateStr.toDoubleOrNull() ?: 35.0
-                                    onAddNewEmployee(empName, empUsername, empPassword, empPhone, empEmail, rate)
+                                    onAddNewEmployee(empName, empPhone, empEmail, rate)
                                     showAddEmployeeDialog = false
                                 }
                             },
@@ -1016,7 +1002,6 @@ fun AdminDashboardScreen(
         var email by remember { mutableStateOf("") }
         var address by remember { mutableStateOf("") }
         var notes by remember { mutableStateOf("") }
-        var defaultPassword by remember { mutableStateOf("ClientPass#" + (1000..9999).random()) }
 
         Dialog(onDismissRequest = { showAddClientDialog = false }) {
             Card(
@@ -1065,23 +1050,10 @@ fun AdminDashboardScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = defaultPassword,
-                        onValueChange = { defaultPassword = it },
-                        label = { Text("Initial Temporary Password *") },
-                        trailingIcon = {
-                            IconButton(onClick = { defaultPassword = "ClientPass#" + (1000..9999).random() }) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Auto-generate password", tint = LavenderPurpleLight)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("add_client_default_password"),
-                        singleLine = true
-                    )
                     Text(
-                        text = "Client logs in with their email and this password, then sets their personal password on first launch.",
+                        text = "After adding the client, use Invite Code to grant secure access with their verified Google account.",
                         color = GunmetalTextMuted,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(top = 2.dp, start = 4.dp)
+                        fontSize = 10.sp
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
@@ -1109,7 +1081,7 @@ fun AdminDashboardScreen(
                             onClick = {
                                 val resolvedContact = contact.ifBlank { clientNameInput }
                                 if (clientNameInput.isNotBlank()) {
-                                    onAddNewClient(clientNameInput.trim(), resolvedContact.trim(), phone, email, address, notes, defaultPassword)
+                                    onAddNewClient(clientNameInput.trim(), resolvedContact.trim(), phone, email, address, notes)
                                     showAddClientDialog = false
                                 }
                             },
@@ -2364,18 +2336,6 @@ fun AdminDashboardScreen(
 
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (onShareClientCredentials != null) {
-                                        Button(
-                                            onClick = { onShareClientCredentials(client.companyName, client.email, "ShiftTrack2026!") },
-                                            modifier = Modifier.weight(1.3f).height(36.dp).testTag("share_credentials_client_btn_${client.id}"),
-                                            colors = ButtonDefaults.buttonColors(containerColor = BloodRed)
-                                        ) {
-                                            Icon(Icons.Default.VpnKey, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Credentials", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-
                                     Button(
                                         onClick = { onShareClientInvite(client.id, client.companyName, client.email) },
                                         modifier = Modifier.weight(1.2f).height(36.dp).testTag("invite_client_btn_${client.id}"),

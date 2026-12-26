@@ -250,6 +250,14 @@ fun LoginScreen(
                     }
 
                     if (onNavigateToJoinWithInvite != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Employees and clients must join with their invitation and verified Google account.",
+                            color = GunmetalTextMuted,
+                            fontSize = 11.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         Spacer(modifier = Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = onNavigateToJoinWithInvite,

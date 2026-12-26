@@ -166,8 +166,8 @@ class MainActivity : ComponentActivity() {
                             onValidateCode = { code, cb ->
                                 viewModel.validateInviteCode(code, cb)
                             },
-                            onRegister = { code, u, p, name, cb ->
-                                viewModel.registerWithInvite(code, u, p, name) { res ->
+                            onRegister = { code, name, firebaseUser, cb ->
+                                viewModel.registerWithInvite(code, name, firebaseUser) { res ->
                                     cb(res)
                                     if (res.isSuccess) {
                                         showJoinWithInvite = false
@@ -284,13 +284,13 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onUpdateSite = { viewModel.updateJobSite(it) },
                                         onDeleteSite = { viewModel.deleteJobSite(it) },
-                                        onAddNewEmployee = { name, u, p, ph, em, r ->
-                                            viewModel.addEmployee(name, u, p, ph, em, r)
+                                        onAddNewEmployee = { name, ph, em, r ->
+                                            viewModel.addEmployee(name, ph, em, r)
                                         },
                                         onUpdateEmployee = { viewModel.updateEmployee(it) },
                                         onDeleteEmployee = { viewModel.deleteEmployee(it) },
-                                        onAddNewClient = { co, cp, ph, em, addr, n, defPass ->
-                                            viewModel.addClient(co, cp, ph, em, addr, n, defPass)
+                                        onAddNewClient = { co, cp, ph, em, addr, n ->
+                                            viewModel.addClient(co, cp, ph, em, addr, n)
                                         },
                                         onUpdateClient = { viewModel.updateClient(it) },
                                         onDeleteClient = { viewModel.deleteClient(it) },
@@ -303,9 +303,6 @@ class MainActivity : ComponentActivity() {
                                             viewModel.generateClientInvite(clientId, companyName, email) { invite ->
                                                 viewModel.shareInvite(this@MainActivity, invite)
                                             }
-                                        },
-                                        onShareClientCredentials = { companyName, email, defPass ->
-                                            viewModel.shareClientCredentials(this@MainActivity, companyName, email, defPass)
                                         },
                                         serviceRates = serviceRates,
                                         baseDispatchFee = baseDispatchFee,
@@ -382,6 +379,7 @@ class MainActivity : ComponentActivity() {
                                 else -> {
                                     // Field Employee Portal
                                     val sites by viewModel.activeSites.collectAsStateWithLifecycle()
+                                    val workspaceMember by viewModel.workspaceMember.collectAsStateWithLifecycle()
                                     val selectedSiteId by viewModel.selectedSiteId.collectAsStateWithLifecycle()
                                     val distanceMode by viewModel.distanceMode.collectAsStateWithLifecycle()
                                     val liveGpsState by viewModel.liveGpsState.collectAsStateWithLifecycle()
@@ -390,8 +388,9 @@ class MainActivity : ComponentActivity() {
                                     val submissionError by viewModel.fieldSubmissionError.collectAsStateWithLifecycle()
                                     val submissionSuccess by viewModel.fieldSubmissionSuccess.collectAsStateWithLifecycle()
                                     val allShifts by viewModel.allShifts.collectAsStateWithLifecycle()
-                                    val myShifts = remember(allShifts, user.id) {
-                                        allShifts.filter { it.shift.employeeId == user.id }
+                                    val employeeLocalId = workspaceMember?.localId ?: user.id
+                                    val myShifts = remember(allShifts, employeeLocalId) {
+                                        allShifts.filter { it.shift.employeeId == employeeLocalId }
                                     }
 
                                     EmployeePortalScreen(

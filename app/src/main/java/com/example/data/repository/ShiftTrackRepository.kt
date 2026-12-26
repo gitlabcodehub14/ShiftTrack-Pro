@@ -6,6 +6,7 @@ import com.example.data.database.AppDatabase
 import com.example.data.entity.*
 import com.example.service.*
 import kotlinx.coroutines.flow.Flow
+import java.util.UUID
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -174,28 +175,6 @@ class ShiftTrackRepository(
             )
         }
 
-        // 5. Pre-seed standard test invite tokens
-        val standardCodes = listOf(
-            Triple("DEMO2026", "EMPLOYEE", "Field Team Member"),
-            Triple("EMP-2026", "EMPLOYEE", "Field Technician"),
-            Triple("FIELD2026", "EMPLOYEE", "Field Specialist"),
-            Triple("CLI-2026", "CLIENT", "Oak Valley Residential Mgmt"),
-            Triple("CLIENT2026", "CLIENT", "Apex Commercial Properties")
-        )
-        for ((code, role, targetName) in standardCodes) {
-            if (database.inviteDao().getInviteByCode(code) == null) {
-                database.inviteDao().insertInvite(
-                    InviteTokenEntity(
-                        inviteCode = code,
-                        role = role,
-                        targetName = targetName,
-                        targetId = 1L,
-                        targetEmail = "",
-                        isUsed = false
-                    )
-                )
-            }
-        }
     }
 
     fun getEmployeeShifts(empId: Long): Flow<List<ShiftWithDetails>> {
@@ -255,8 +234,10 @@ class ShiftTrackRepository(
         }
 
         // Inside perimeter: Insert shift log
-        val shiftId = database.shiftLogDao().insertShift(
+        val shiftId = (UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE).coerceAtLeast(1L)
+        database.shiftLogDao().insertShift(
             ShiftLogEntity(
+                id = shiftId,
                 employeeId = employeeId,
                 jobSiteId = siteId,
                 clockInTime = clockInTime,
@@ -378,21 +359,20 @@ class ShiftTrackRepository(
     // Employee CRUD
     suspend fun addEmployee(
         displayName: String,
-        username: String,
-        password: String,
         phone: String,
         email: String,
         hourlyPayRate: Double
     ): Long {
+        val cleanEmail = email.trim().lowercase()
         val employee = UserAccountEntity(
-            username = username.trim(),
-            password = password.trim(),
+            username = cleanEmail.substringBefore("@").ifBlank { "employee" },
+            password = "",
             displayName = displayName.trim(),
             role = "EMPLOYEE",
-            hourlyPayRate = hourlyPayRate,
+            hourlyPayRate = hourlyPayRate.coerceIn(0.0, 5000.0),
             avatarColorHex = "#7C3AED",
             phone = phone.trim(),
-            email = email.trim()
+            email = cleanEmail
         )
         val id = database.userDao().insertUser(employee)
         database.auditAlertDao().insertAlert(
@@ -428,34 +408,15 @@ class ShiftTrackRepository(
     }
 
     // Client CRUD
-    suspend fun addClient(client: ClientEntity, defaultPassword: String = "ShiftTrack2026!"): Long {
+    suspend fun addClient(client: ClientEntity): Long {
         val id = database.clientDao().insertClient(client)
 
         val cleanEmail = client.email.trim()
-        val username = if (cleanEmail.contains("@")) {
-            cleanEmail.substringBefore("@").lowercase().replace(".", "_") + "_client"
-        } else {
-            "client_${id}"
-        }
-
-        val clientUser = UserAccountEntity(
-            username = username,
-            password = defaultPassword.trim().ifBlank { "ShiftTrack2026!" },
-            displayName = client.companyName,
-            role = "CLIENT",
-            hourlyPayRate = 0.0,
-            avatarColorHex = "#6D28D9",
-            phone = client.phone,
-            email = cleanEmail,
-            clientId = id,
-            mustChangePassword = true
-        )
-        database.userDao().insertUser(clientUser)
 
         database.auditAlertDao().insertAlert(
             AuditAlertEntity(
                 title = "New Client Registered",
-                message = "Client company '${client.companyName}' added. Account provisioned for email '$cleanEmail' with default credentials.",
+                message = "Client company '${client.companyName}' added for email '$cleanEmail'. Create an invitation to grant portal access.",
                 type = "INFO"
             )
         )
@@ -623,12 +584,16 @@ class ShiftTrackRepository(
 
     val allInvites: Flow<List<InviteTokenEntity>> = database.inviteDao().getAllInvites()
 
-    suspend fun createEmployeeInvite(targetName: String, email: String = ""): InviteTokenEntity {
-        val randomSuffix = (1000..9999).random()
-        val code = "EMP-$randomSuffix"
+    suspend fun createEmployeeInvite(
+        employeeId: Long,
+        targetName: String,
+        email: String
+    ): InviteTokenEntity {
+        val code = "EMP-${UUID.randomUUID().toString().replace("-", "").take(24).uppercase(Locale.US)}"
         val invite = InviteTokenEntity(
             inviteCode = code,
             role = "EMPLOYEE",
+            targetId = employeeId,
             targetName = targetName.ifBlank { "New Team Member" },
             targetEmail = email.trim(),
             isUsed = false
@@ -644,9 +609,8 @@ class ShiftTrackRepository(
         return invite
     }
 
-    suspend fun createClientInvite(clientId: Long, companyName: String, email: String = ""): InviteTokenEntity {
-        val randomSuffix = (1000..9999).random()
-        val code = "CLI-$randomSuffix"
+    suspend fun createClientInvite(clientId: Long, companyName: String, email: String): InviteTokenEntity {
+        val code = "CLI-${UUID.randomUUID().toString().replace("-", "").take(24).uppercase(Locale.US)}"
         val invite = InviteTokenEntity(
             inviteCode = code,
             role = "CLIENT",
@@ -687,80 +651,7 @@ class ShiftTrackRepository(
             if (cliCandidate != null) return cliCandidate
         }
 
-        // Cross-device resilient fallback: if an invite code was generated on another device
-        // and entered here, recognize valid format and synthesize the token so user is never blocked
-        if (sanitized.startsWith("EMP-") || sanitized.startsWith("STAFF-") || sanitized.startsWith("FIELD-") || sanitized == "DEMO2026" || sanitized == "FIELD2026") {
-            val dynamicToken = InviteTokenEntity(
-                inviteCode = sanitized,
-                role = "EMPLOYEE",
-                targetName = "Field Team Member",
-                targetEmail = "",
-                isUsed = false
-            )
-            database.inviteDao().insertInvite(dynamicToken)
-            return dynamicToken
-        }
-
-        if (sanitized.startsWith("CLI-") || sanitized.startsWith("CLIENT-") || sanitized == "CLIENT2026") {
-            val dynamicToken = InviteTokenEntity(
-                inviteCode = sanitized,
-                role = "CLIENT",
-                targetName = "Valued Client",
-                targetEmail = "",
-                targetId = 1L,
-                isUsed = false
-            )
-            database.inviteDao().insertInvite(dynamicToken)
-            return dynamicToken
-        }
-
         return null
-    }
-
-    suspend fun registerWithInvite(
-        inviteCode: String,
-        username: String,
-        password: String,
-        displayName: String
-    ): Result<UserAccountEntity> {
-        val invite = getInviteByCode(inviteCode)
-            ?: return Result.failure(Exception("Invite code not found. Please verify the code."))
-        val cleanCode = invite.inviteCode
-
-        if (invite.isUsed) {
-            return Result.failure(Exception("This invite code has already been redeemed."))
-        }
-
-        val existing = database.userDao().getUserByUsername(username.trim())
-        if (existing != null) {
-            return Result.failure(Exception("Username '$username' is already taken. Please choose another."))
-        }
-
-        val role = invite.role.uppercase()
-        val newUser = UserAccountEntity(
-            username = username.trim(),
-            password = password.trim(),
-            displayName = displayName.trim().ifBlank { invite.targetName },
-            role = role,
-            hourlyPayRate = if (role == "EMPLOYEE") 35.0 else 0.0,
-            avatarColorHex = if (role == "CLIENT") "#6D28D9" else "#2563EB",
-            phone = "",
-            email = invite.targetEmail,
-            clientId = if (role == "CLIENT") invite.targetId else null
-        )
-
-        val id = database.userDao().insertUser(newUser)
-        database.inviteDao().markInviteUsed(cleanCode)
-
-        database.auditAlertDao().insertAlert(
-            AuditAlertEntity(
-                title = if (role == "CLIENT") "Client Portal Activated" else "New Employee Registered",
-                message = "${newUser.displayName} completed registration via invite $cleanCode as $role.",
-                type = "INFO"
-            )
-        )
-
-        return Result.success(newUser.copy(id = id))
     }
 
     suspend fun markInvoicePaid(invoiceId: Long) {

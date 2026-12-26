@@ -37,6 +37,48 @@ service cloud.firestore {
              (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function workspaceMemberPath() {
+      return /databases/$(database)/documents/workspace_members/$(request.auth.token.email.lower());
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             exists(workspaceMemberPath()) &&
+             get(workspaceMemberPath()).data.authUid == request.auth.uid &&
+             get(workspaceMemberPath()).data.workspaceId == workspaceId;
+    }
+
+    function isWorkspaceEmployee(workspaceId) {
+      return isWorkspaceMember(workspaceId) &&
+             get(workspaceMemberPath()).data.role == 'EMPLOYEE';
+    }
+
+    function isWorkspaceClient(workspaceId) {
+      return isWorkspaceMember(workspaceId) &&
+             get(workspaceMemberPath()).data.role == 'CLIENT';
+    }
+
+    function workspaceMemberLocalId() {
+      return get(workspaceMemberPath()).data.localId;
+    }
+
+    function employeeMayCreateShift(workspaceId) {
+      let sitePath = /databases/$(database)/documents/users/$(workspaceId)/job_sites/site_$(incoming().jobSiteLocalId);
+      let employeePath = /databases/$(database)/documents/users/$(workspaceId)/employees/employee_$(workspaceMemberLocalId());
+      return isWorkspaceEmployee(workspaceId) &&
+             incoming().employeeLocalId == workspaceMemberLocalId() &&
+             incoming().employeeEmail == request.auth.token.email.lower() &&
+             incoming().employeeName == get(employeePath).data.displayName &&
+             incoming().jobSiteLocalId is int &&
+             exists(sitePath) &&
+             get(sitePath).data.active == true &&
+             incoming().get('clientLocalId', null) == get(sitePath).data.get('clientLocalId', null) &&
+             incoming().status == 'PENDING' &&
+             incoming().get('verifiedBy', null) == null &&
+             incoming().get('adminNote', null) == null;
+    }
+
     // --- VALIDATION HELPERS ---
     function isValidUserProfile(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
@@ -90,6 +132,10 @@ service cloud.firestore {
              data.clockInTime is int && data.clockInTime >= 0 &&
              data.clockOutTime is int && data.clockOutTime >= 0 &&
              data.breakMinutes is int && data.breakMinutes >= 0 && data.breakMinutes <= 480 &&
+             (!('employeeLocalId' in data) || data.employeeLocalId is int) &&
+             (!('employeeEmail' in data) || data.employeeEmail is string) &&
+             (!('jobSiteLocalId' in data) || data.jobSiteLocalId is int) &&
+             (!('clientLocalId' in data) || data.clientLocalId is int) &&
              (!('submissionLat' in data) || (data.submissionLat is number && data.submissionLat >= -90 && data.submissionLat <= 90)) &&
              (!('submissionLng' in data) || (data.submissionLng is number && data.submissionLng >= -180 && data.submissionLng <= 180)) &&
              (!('distanceFromSiteMeters' in data) || (data.distanceFromSiteMeters is number && data.distanceFromSiteMeters >= 0)) &&
@@ -108,6 +154,7 @@ service cloud.firestore {
              data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60 &&
              data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120 &&
              (!('jobSiteLocalId' in data) || data.jobSiteLocalId is int) &&
+             (!('clientLocalId' in data) || data.clientLocalId is int) &&
              (!('month' in data) || (data.month is int && data.month >= 1 && data.month <= 12)) &&
              (!('year' in data) || (data.year is int && data.year >= 2020 && data.year <= 2100)) &&
              data.totalHours is number && data.totalHours >= 0 && data.totalHours <= 10000 &&
@@ -117,6 +164,59 @@ service cloud.firestore {
              (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 10000)) &&
              data.sha256Seal is string && data.sha256Seal.size() >= 8 && data.sha256Seal.size() <= 128 &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    // Invitation codes are unguessable bearer tokens; public access is get-only.
+    match /workspace_invites/{inviteCode} {
+      allow get: if true;
+      allow list: if isTokenAdmin() && resource.data.workspaceId == request.auth.uid;
+      allow create: if isTokenAdmin() &&
+                       incoming().workspaceId == request.auth.uid &&
+                       incoming().role in ['EMPLOYEE', 'CLIENT'] &&
+                       incoming().localId is int && incoming().localId >= 0 &&
+                       incoming().email is string && incoming().email.size() >= 3 &&
+                       incoming().email.size() <= 150 &&
+                       incoming().usedBy == '' &&
+                       incoming().createdAt is timestamp &&
+                       incoming().expiresAt is timestamp &&
+                       incoming().expiresAt > request.time;
+      allow update: if isSignedIn() &&
+                       request.auth.token.email_verified == true &&
+                       resource.data.email == request.auth.token.email.lower() &&
+                       resource.data.usedBy == '' &&
+                       incoming().usedBy == request.auth.uid &&
+                       incoming().diff(resource.data).affectedKeys().hasOnly(['usedBy', 'usedAt']) &&
+                       existsAfter(/databases/$(database)/documents/workspace_members/$(request.auth.token.email.lower()));
+      allow delete: if isTokenAdmin() && resource.data.workspaceId == request.auth.uid;
+    }
+
+    match /workspace_members/{memberEmail} {
+      allow get: if isSignedIn() &&
+                    (isAdmin() || (
+                      request.auth.token.email_verified == true &&
+                      memberEmail == request.auth.token.email.lower() &&
+                      (!exists(/databases/$(database)/documents/workspace_members/$(memberEmail)) ||
+                       (resource.data.email == request.auth.token.email.lower() &&
+                        resource.data.authUid == request.auth.uid))
+                    ));
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       request.auth.token.email_verified == true &&
+                       memberEmail == request.auth.token.email.lower() &&
+                       incoming().email == request.auth.token.email.lower() &&
+                       incoming().inviteCode is string &&
+                       incoming().authUid == request.auth.uid &&
+                       incoming().role in ['EMPLOYEE', 'CLIENT'] &&
+                       incoming().keys().hasOnly(['workspaceId', 'authUid', 'email', 'role', 'localId', 'displayName', 'createdAt', 'inviteCode']) &&
+                       incoming().localId is int && incoming().localId >= 0 &&
+                       existsAfter(/databases/$(database)/documents/workspace_invites/$(incoming().inviteCode)) &&
+                       getAfter(/databases/$(database)/documents/workspace_invites/$(incoming().inviteCode)).data.usedBy == request.auth.uid &&
+                       getAfter(/databases/$(database)/documents/workspace_invites/$(incoming().inviteCode)).data.workspaceId == incoming().workspaceId &&
+                       getAfter(/databases/$(database)/documents/workspace_invites/$(incoming().inviteCode)).data.role == incoming().role &&
+                       getAfter(/databases/$(database)/documents/workspace_invites/$(incoming().inviteCode)).data.localId == incoming().localId;
+      allow update: if isAdmin() &&
+                       incoming().diff(resource.data).affectedKeys().hasOnly(['role', 'localId', 'workspaceId']);
+      allow delete: if isAdmin();
     }
 
     // --- ADMIN REGISTRY (Read-only for verified admin lookup) ---
@@ -158,8 +258,10 @@ service cloud.firestore {
 
       // --- RATE SETTINGS ---
       match /rate_settings/{settingId} {
-        allow get: if isSignedIn() && isValidId(settingId) && (request.auth.uid == userId || isAdmin());
-        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+        allow get: if isSignedIn() && isValidId(settingId) &&
+                      (request.auth.uid == userId || isAdmin() || isWorkspaceMember(userId));
+        allow list: if isSignedIn() &&
+                       (request.auth.uid == userId || isTokenAdmin() || isWorkspaceMember(userId));
 
         allow create: if isSignedIn() &&
                          isValidId(settingId) &&
@@ -186,8 +288,14 @@ service cloud.firestore {
 
       // --- JOB SITES ---
       match /job_sites/{siteId} {
-        allow get: if isSignedIn() && isValidId(siteId) && (request.auth.uid == userId || isAdmin());
-        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+        allow get: if isSignedIn() && isValidId(siteId) &&
+                      (request.auth.uid == userId || isAdmin() ||
+                       isWorkspaceEmployee(userId) ||
+                       (isWorkspaceClient(userId) && resource.data.clientLocalId == workspaceMemberLocalId()));
+        allow list: if isSignedIn() &&
+                       (request.auth.uid == userId || isTokenAdmin() ||
+                        isWorkspaceEmployee(userId) ||
+                        (isWorkspaceClient(userId) && resource.data.clientLocalId == workspaceMemberLocalId()));
 
         allow create: if isSignedIn() &&
                          isValidId(siteId) &&
@@ -215,8 +323,12 @@ service cloud.firestore {
 
       // --- CLIENTS ---
       match /clients/{clientId} {
-        allow get: if isSignedIn() && isValidId(clientId) && (request.auth.uid == userId || isAdmin());
-        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+        allow get: if isSignedIn() && isValidId(clientId) &&
+                      (request.auth.uid == userId || isAdmin() ||
+                       (isWorkspaceClient(userId) && resource.data.localId == workspaceMemberLocalId()));
+        allow list: if isSignedIn() &&
+                       (request.auth.uid == userId || isTokenAdmin() ||
+                        (isWorkspaceClient(userId) && resource.data.localId == workspaceMemberLocalId()));
 
         allow create: if isSignedIn() &&
                          isValidId(clientId) &&
@@ -242,16 +354,56 @@ service cloud.firestore {
         allow delete: if isSignedIn() && isValidId(clientId) && (request.auth.uid == userId || isAdmin());
       }
 
-      // --- SHIFTS ---
-      match /shifts/{shiftId} {
-        allow get: if isSignedIn() && isValidId(shiftId) && (request.auth.uid == userId || isAdmin());
+      // --- EMPLOYEES ---
+      match /employees/{employeeId} {
+        allow get: if isSignedIn() && isValidId(employeeId) &&
+                      (request.auth.uid == userId || isAdmin() ||
+                       (isWorkspaceEmployee(userId) &&
+                        resource.data.localId == workspaceMemberLocalId() &&
+                        resource.data.email == request.auth.token.email.lower()));
         allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
 
         allow create: if isSignedIn() &&
-                         isValidId(shiftId) &&
+                         isValidId(employeeId) &&
                          (request.auth.uid == userId || isAdmin()) &&
+                         incoming().userId == userId &&
+                         incoming().localId is int &&
+                         incoming().displayName is string &&
+                         incoming().email is string &&
+                         incoming().hourlyPayRate is number &&
+                         incoming().active is bool;
+
+        allow update: if isSignedIn() &&
+                         isValidId(employeeId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().userId == resource.data.userId &&
+                         incoming().localId == resource.data.localId;
+
+        allow delete: if isSignedIn() &&
+                         isValidId(employeeId) &&
+                         (request.auth.uid == userId || isAdmin());
+      }
+
+      // --- SHIFTS ---
+      match /shifts/{shiftId} {
+        allow get: if isSignedIn() && isValidId(shiftId) &&
+                      (request.auth.uid == userId || isAdmin() ||
+                       (isWorkspaceEmployee(userId) &&
+                        resource.data.employeeLocalId == workspaceMemberLocalId()) ||
+                       (isWorkspaceClient(userId) &&
+                        resource.data.clientLocalId == workspaceMemberLocalId()));
+        allow list: if isSignedIn() &&
+                       (request.auth.uid == userId || isTokenAdmin() ||
+                        (isWorkspaceEmployee(userId) &&
+                         resource.data.employeeLocalId == workspaceMemberLocalId()) ||
+                        (isWorkspaceClient(userId) &&
+                         resource.data.clientLocalId == workspaceMemberLocalId()));
+
+        allow create: if isSignedIn() &&
+                         isValidId(shiftId) &&
+                         (request.auth.uid == userId || isAdmin() || employeeMayCreateShift(userId)) &&
                          incoming().keys().hasAll(['userId', 'localId', 'employeeName', 'siteName', 'clockInTime', 'clockOutTime', 'breakMinutes', 'isGeofenceVerified', 'workSummary', 'status', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'employeeName', 'siteName', 'clockInTime', 'clockOutTime', 'breakMinutes', 'submissionLat', 'submissionLng', 'distanceFromSiteMeters', 'isGeofenceVerified', 'workSummary', 'status', 'verifiedBy', 'adminNote', 'photoCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'employeeName', 'siteName', 'clockInTime', 'clockOutTime', 'breakMinutes', 'submissionLat', 'submissionLng', 'distanceFromSiteMeters', 'isGeofenceVerified', 'employeeLocalId', 'employeeEmail', 'jobSiteLocalId', 'clientLocalId', 'workSummary', 'status', 'verifiedBy', 'adminNote', 'photoCount', 'createdAt', 'updatedAt']) &&
                          incoming().createdAt is timestamp &&
                          incoming().createdAt <= request.time &&
                          isValidShiftLog(incoming(), userId);
@@ -260,6 +412,13 @@ service cloud.firestore {
                          isValidId(shiftId) &&
                          isValidShiftLog(incoming(), userId) && (
                            isAdmin() || (
+                             isWorkspaceEmployee(userId) &&
+                             resource.data.employeeLocalId == workspaceMemberLocalId() &&
+                             incoming().employeeLocalId == resource.data.employeeLocalId &&
+                             incoming().employeeEmail == request.auth.token.email.lower() &&
+                             resource.data.status != 'APPROVED' &&
+                             incoming().diff(resource.data).affectedKeys().hasOnly(['workSummary', 'photoCount', 'updatedAt'])
+                           ) || (
                              request.auth.uid == userId &&
                              existing().status != 'APPROVED' &&
                              incoming().userId == existing().userId &&
@@ -274,14 +433,20 @@ service cloud.firestore {
 
       // --- INVOICES ---
       match /invoices/{invoiceId} {
-        allow get: if isSignedIn() && isValidId(invoiceId) && (request.auth.uid == userId || isAdmin());
-        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+        allow get: if isSignedIn() && isValidId(invoiceId) &&
+                      (request.auth.uid == userId || isAdmin() ||
+                       (isWorkspaceClient(userId) &&
+                        resource.data.clientLocalId == workspaceMemberLocalId()));
+        allow list: if isSignedIn() &&
+                       (request.auth.uid == userId || isTokenAdmin() ||
+                        (isWorkspaceClient(userId) &&
+                         resource.data.clientLocalId == workspaceMemberLocalId()));
 
         allow create: if isSignedIn() &&
                          isValidId(invoiceId) &&
                          (request.auth.uid == userId || isAdmin()) &&
                          incoming().keys().hasAll(['userId', 'localId', 'invoiceNumber', 'clientName', 'totalHours', 'hourlyRate', 'grossAmount', 'status', 'sha256Seal', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'localId', 'invoiceNumber', 'clientName', 'jobSiteLocalId', 'month', 'year', 'totalHours', 'hourlyRate', 'grossAmount', 'status', 'encryptedPayload', 'sha256Seal', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'invoiceNumber', 'clientName', 'jobSiteLocalId', 'clientLocalId', 'month', 'year', 'totalHours', 'hourlyRate', 'grossAmount', 'status', 'encryptedPayload', 'sha256Seal', 'createdAt', 'updatedAt']) &&
                          incoming().createdAt is timestamp &&
                          incoming().createdAt <= request.time &&
                          isValidInvoiceRecord(incoming(), userId);
@@ -290,6 +455,11 @@ service cloud.firestore {
                          isValidId(invoiceId) &&
                          isValidInvoiceRecord(incoming(), userId) && (
                            isAdmin() || (
+                             isWorkspaceClient(userId) &&
+                             resource.data.clientLocalId == workspaceMemberLocalId() &&
+                             incoming().clientLocalId == resource.data.clientLocalId &&
+                             incoming().diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+                           ) || (
                              request.auth.uid == userId &&
                              existing().status != 'PAID' &&
                              incoming().userId == existing().userId &&

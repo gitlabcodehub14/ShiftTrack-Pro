@@ -10,12 +10,14 @@ import com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
@@ -47,7 +49,8 @@ class FirestoreCloudRepository(
 
     fun observeUserProfile(userId: String): Flow<CloudUserProfile?> {
         val docRef = db.collection("users").document(userId)
-        return docRef.snapshots()
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObject(CloudUserProfile::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -122,11 +125,191 @@ class FirestoreCloudRepository(
         }
     }
 
+    suspend fun getWorkspaceMember(email: String): Result<CloudWorkspaceMember?> {
+        val docRef = db.collection("workspace_members").document(email.trim().lowercase())
+        return try {
+            val snapshot = docRef.get().await()
+            Result.success(snapshot.toObject(CloudWorkspaceMember::class.java, ServerTimestampBehavior.ESTIMATE))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeWorkspaceMember(email: String): Flow<CloudWorkspaceMember?> {
+        val docRef = db.collection("workspace_members").document(email.trim().lowercase())
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
+            .map { it.toObject(CloudWorkspaceMember::class.java, ServerTimestampBehavior.ESTIMATE) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null) {
+                    handleFirestoreError(exceptionToLog, OperationType.GET, docRef.path)
+                }
+                throw error
+            }
+    }
+
+    suspend fun getWorkspaceInvite(code: String): Result<CloudWorkspaceInvite?> {
+        val docRef = db.collection("workspace_invites").document(code.trim().uppercase())
+        return try {
+            val snapshot = docRef.get().await()
+            Result.success(snapshot.toObject(CloudWorkspaceInvite::class.java, ServerTimestampBehavior.ESTIMATE))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createWorkspaceInvite(invite: CloudWorkspaceInvite): Result<String> {
+        val docRef = db.collection("workspace_invites").document(invite.id.trim().uppercase())
+        return try {
+            docRef.set(invite.toCreateMap()).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteWorkspaceMember(email: String): Result<Unit> {
+        val docRef = db.collection("workspace_members").document(email.trim().lowercase())
+        return try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteWorkspaceInvites(workspaceId: String, localId: Long): Result<Unit> {
+        val collection = db.collection("workspace_invites")
+        return try {
+            val snapshot = collection.whereEqualTo("workspaceId", workspaceId).get().await()
+            snapshot.documents
+                .filter { it.getLong("localId") == localId }
+                .chunked(400)
+                .forEach { documents ->
+                    val batch = db.batch()
+                    documents.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, collection.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun redeemWorkspaceInvite(code: String, user: FirebaseUser): Result<CloudWorkspaceMember> {
+        if (auth.currentUser?.uid != user.uid) {
+            return Result.failure(IllegalStateException("Sign in with the invited Firebase account before joining."))
+        }
+        val email = user.email.orEmpty().trim().lowercase()
+        if (!user.isEmailVerified || email.isBlank()) {
+            return Result.failure(IllegalStateException("Use a verified Google account that matches the invite email."))
+        }
+
+        val inviteRef = db.collection("workspace_invites").document(code.trim().uppercase())
+        val memberRef = db.collection("workspace_members").document(email)
+        return try {
+            val member = db.runTransaction { transaction ->
+                val inviteSnapshot = transaction.get(inviteRef)
+                if (!inviteSnapshot.exists()) throw IllegalStateException("Invite code not found.")
+
+                val invite = inviteSnapshot.toObject(
+                    CloudWorkspaceInvite::class.java,
+                    ServerTimestampBehavior.ESTIMATE
+                ) ?: throw IllegalStateException("Invite is invalid.")
+                if (!invite.email.equals(email, ignoreCase = true)) {
+                    throw IllegalStateException("This invitation was issued to a different email address.")
+                }
+                if (invite.usedBy != null && invite.usedBy.isNotBlank() && invite.usedBy != user.uid) {
+                    throw IllegalStateException("This invitation has already been redeemed.")
+                }
+                if (invite.expiresAt != null && invite.expiresAt.toDate().before(java.util.Date())) {
+                    throw IllegalStateException("This invitation has expired. Ask your administrator for a new one.")
+                }
+
+                val existingMember = transaction.get(memberRef)
+                if (existingMember.exists()) {
+                    val existing = existingMember.toObject(
+                        CloudWorkspaceMember::class.java,
+                        ServerTimestampBehavior.ESTIMATE
+                    )
+                    if (existing == null ||
+                        existing.authUid != user.uid ||
+                        existing.workspaceId != invite.workspaceId ||
+                        existing.role != invite.role ||
+                        existing.localId != invite.localId
+                    ) {
+                        throw IllegalStateException("This account is already linked to another workspace.")
+                    }
+                    if (invite.usedBy == user.uid) return@runTransaction existing
+                    throw IllegalStateException("This account is already a workspace member.")
+                }
+
+                val created = CloudWorkspaceMember(
+                    id = email,
+                    authUid = user.uid,
+                    workspaceId = invite.workspaceId,
+                    email = email,
+                    role = invite.role,
+                    localId = invite.localId,
+                    displayName = invite.targetName
+                )
+                transaction.set(
+                    memberRef,
+                    mapOf(
+                        "workspaceId" to invite.workspaceId,
+                        "authUid" to user.uid,
+                        "email" to email,
+                        "role" to invite.role,
+                        "localId" to invite.localId,
+                        "displayName" to created.displayName.take(100),
+                        "inviteCode" to inviteRef.id,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                transaction.update(
+                    inviteRef,
+                    mapOf(
+                        "usedBy" to user.uid,
+                        "usedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                created
+            }.await()
+            Result.success(member)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, inviteRef.path)
+            Result.failure(e)
+        }
+    }
+
     // --- RATE SETTINGS ---
 
     fun observeRateSettings(userId: String): Flow<List<CloudRateSettings>> {
         val colRef = db.collection("users").document(userId).collection("rate_settings")
-        return colRef.snapshots()
+        return colRef.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObjects(CloudRateSettings::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -169,9 +352,19 @@ class FirestoreCloudRepository(
 
     // --- SHIFTS ---
 
-    fun observeShifts(userId: String): Flow<List<CloudShiftLog>> {
+    fun observeShifts(
+        userId: String,
+        employeeLocalId: Long? = null,
+        clientLocalId: Long? = null
+    ): Flow<List<CloudShiftLog>> {
         val colRef = db.collection("users").document(userId).collection("shifts")
-        return colRef.snapshots()
+        val query = when {
+            employeeLocalId != null -> colRef.whereEqualTo("employeeLocalId", employeeLocalId)
+            clientLocalId != null -> colRef.whereEqualTo("clientLocalId", clientLocalId)
+            else -> colRef
+        }
+        return query.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObjects(CloudShiftLog::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -188,7 +381,11 @@ class FirestoreCloudRepository(
             }
     }
 
-    suspend fun upsertShiftLog(shift: CloudShiftLog, targetUserId: String? = null): Result<String> {
+    suspend fun upsertShiftLog(
+        shift: CloudShiftLog,
+        targetUserId: String? = null,
+        createOnly: Boolean = false
+    ): Result<String> {
         val uid = targetUserId ?: try {
             requireUserId()
         } catch (e: Exception) {
@@ -197,6 +394,10 @@ class FirestoreCloudRepository(
         val docId = shift.id.ifBlank { "shift_${shift.localId}" }
         val docRef = db.collection("users").document(uid).collection("shifts").document(docId)
         return try {
+            if (createOnly) {
+                docRef.set(shift.copy(userId = uid).toCreateMap()).await()
+                return Result.success(docId)
+            }
             val existingSnap = docRef.get().await()
             if (existingSnap.exists()) {
                 val existingModel = existingSnap.toObject(CloudShiftLog::class.java, ServerTimestampBehavior.ESTIMATE)
@@ -205,8 +406,12 @@ class FirestoreCloudRepository(
                         "workSummary" to shift.workSummary.take(2000),
                         "status" to shift.status,
                         "photoCount" to shift.photoCount.coerceIn(0L, 100L),
+                        "employeeEmail" to shift.employeeEmail.trim().lowercase().take(150),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
+                    shift.employeeLocalId?.let { updateMap["employeeLocalId"] = it }
+                    shift.jobSiteLocalId?.let { updateMap["jobSiteLocalId"] = it }
+                    shift.clientLocalId?.let { updateMap["clientLocalId"] = it }
                     shift.verifiedBy?.let { updateMap["verifiedBy"] = it.take(100) }
                     shift.adminNote?.let { updateMap["adminNote"] = it.take(500) }
                     docRef.update(updateMap).await()
@@ -263,9 +468,11 @@ class FirestoreCloudRepository(
 
     // --- JOB SITES ---
 
-    fun observeJobSites(userId: String): Flow<List<CloudJobSite>> {
+    fun observeJobSites(userId: String, clientLocalId: Long? = null): Flow<List<CloudJobSite>> {
         val colRef = db.collection("users").document(userId).collection("job_sites")
-        return colRef.snapshots()
+        val query = clientLocalId?.let { colRef.whereEqualTo("clientLocalId", it) } ?: colRef
+        return query.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObjects(CloudJobSite::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -303,7 +510,7 @@ class FirestoreCloudRepository(
                     "active" to site.active,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                site.clientLocalId?.let { updateMap["clientLocalId"] = it }
+                updateMap["clientLocalId"] = site.clientLocalId ?: FieldValue.delete()
                 docRef.update(updateMap).await()
             } else {
                 docRef.set(site.copy(userId = uid).toCreateMap()).await()
@@ -317,11 +524,26 @@ class FirestoreCloudRepository(
         }
     }
 
+    suspend fun deleteJobSite(siteId: String, workspaceId: String = requireUserId()): Result<Unit> {
+        val docRef = db.collection("users").document(workspaceId).collection("job_sites").document(siteId)
+        return try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
     // --- CLIENTS ---
 
-    fun observeClients(userId: String): Flow<List<CloudClientRecord>> {
+    fun observeClients(userId: String, clientLocalId: Long? = null): Flow<List<CloudClientRecord>> {
         val colRef = db.collection("users").document(userId).collection("clients")
-        return colRef.snapshots()
+        val query = clientLocalId?.let { colRef.whereEqualTo("localId", it) } ?: colRef
+        return query.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObjects(CloudClientRecord::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -371,11 +593,110 @@ class FirestoreCloudRepository(
         }
     }
 
+    suspend fun deleteClientRecord(clientId: String, workspaceId: String = requireUserId()): Result<Unit> {
+        val docRef = db.collection("users").document(workspaceId).collection("clients").document(clientId)
+        return try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertEmployeeRecord(employee: CloudEmployeeRecord): Result<String> {
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val docId = employee.id.ifBlank { "employee_${employee.localId}" }
+        val docRef = db.collection("users").document(uid).collection("employees").document(docId)
+        return try {
+            val snapshot = docRef.get().await()
+            val values = employee.copy(userId = uid).toCreateMap()
+            if (snapshot.exists()) {
+                docRef.update(values - "createdAt").await()
+            } else {
+                docRef.set(values).await()
+            }
+            Result.success(docId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getEmployeeRecord(workspaceId: String, employeeId: Long): Result<CloudEmployeeRecord?> {
+        val docRef = db.collection("users").document(workspaceId)
+            .collection("employees").document("employee_$employeeId")
+        return try {
+            val snapshot = docRef.get().await()
+            Result.success(snapshot.toObject(CloudEmployeeRecord::class.java, ServerTimestampBehavior.ESTIMATE))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeEmployees(workspaceId: String): Flow<List<CloudEmployeeRecord>> {
+        val colRef = db.collection("users").document(workspaceId).collection("employees")
+        return colRef.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
+            .map { it.toObjects(CloudEmployeeRecord::class.java, ServerTimestampBehavior.ESTIMATE) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null) handleFirestoreError(exceptionToLog, OperationType.LIST, colRef.path)
+                throw error
+            }
+    }
+
+    suspend fun deleteEmployeeRecord(employeeId: String, workspaceId: String = requireUserId()): Result<Unit> {
+        val docRef = db.collection("users").document(workspaceId).collection("employees").document(employeeId)
+        return try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeEmployeeRecord(workspaceId: String, employeeId: Long): Flow<CloudEmployeeRecord?> {
+        val docRef = db.collection("users").document(workspaceId)
+            .collection("employees").document("employee_$employeeId")
+        return docRef.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
+            .map { it.toObject(CloudEmployeeRecord::class.java, ServerTimestampBehavior.ESTIMATE) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val exceptionToLog = firestoreError ?: (error as? Exception)
+                if (exceptionToLog != null) handleFirestoreError(exceptionToLog, OperationType.GET, docRef.path)
+                throw error
+            }
+    }
     // --- INVOICES ---
 
-    fun observeInvoices(userId: String): Flow<List<CloudInvoiceRecord>> {
+    fun observeInvoices(userId: String, clientLocalId: Long? = null): Flow<List<CloudInvoiceRecord>> {
         val colRef = db.collection("users").document(userId).collection("invoices")
-        return colRef.snapshots()
+        val query = clientLocalId?.let { colRef.whereEqualTo("clientLocalId", it) } ?: colRef
+        return query.snapshots(MetadataChanges.INCLUDE)
+            .filter { !it.metadata.isFromCache }
             .map { snapshot ->
                 snapshot.toObjects(CloudInvoiceRecord::class.java, ServerTimestampBehavior.ESTIMATE)
             }
@@ -392,8 +713,11 @@ class FirestoreCloudRepository(
             }
     }
 
-    suspend fun upsertInvoiceRecord(invoice: CloudInvoiceRecord): Result<String> {
-        val uid = try {
+    suspend fun upsertInvoiceRecord(
+        invoice: CloudInvoiceRecord,
+        targetUserId: String? = null
+    ): Result<String> {
+        val uid = targetUserId ?: try {
             requireUserId()
         } catch (e: Exception) {
             return Result.failure(e)

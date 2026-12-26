@@ -15,6 +15,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -32,6 +33,15 @@ abstract class FirestoreEmulatorTestBase {
 
     @Before
     open fun setUpFirebase() {
+        val firestoreAddress = System.getenv("FIRESTORE_EMULATOR_HOST")
+        val authAddress = System.getenv("FIREBASE_AUTH_EMULATOR_HOST")
+        assumeTrue(
+            "Run the Firestore and Auth emulators to enable these tests.",
+            !firestoreAddress.isNullOrBlank() && !authAddress.isNullOrBlank()
+        )
+        val (firestoreHost, firestorePort) = firestoreAddress!!.split(":")
+        val (authHost, authPort) = authAddress!!.split(":")
+
         val context = ApplicationProvider.getApplicationContext<Context>()
         val resId = context.resources.getIdentifier("firestore_database_id", "string", context.packageName)
         databaseId = if (resId != 0) {
@@ -50,13 +60,13 @@ abstract class FirestoreEmulatorTestBase {
                     .build()
             )
             val newFirestore = FirebaseFirestore.getInstance(newApp, databaseId)
-            newFirestore.useEmulator(EMULATOR_HOST, FIRESTORE_PORT)
+            newFirestore.useEmulator(firestoreHost, firestorePort.toInt())
             newFirestore.firestoreSettings = FirebaseFirestoreSettings.Builder()
                 .setLocalCacheSettings(MemoryCacheSettings.newBuilder().build())
                 .build()
 
             val newAuth = FirebaseAuth.getInstance(newApp)
-            newAuth.useEmulator(EMULATOR_HOST, AUTH_PORT)
+            newAuth.useEmulator(authHost, authPort.toInt())
             newApp
         } else {
             FirebaseApp.getInstance()
@@ -68,7 +78,7 @@ abstract class FirestoreEmulatorTestBase {
 
     @After
     open fun tearDownFirebase() {
-        auth.signOut()
+        if (::auth.isInitialized) auth.signOut()
     }
 
     protected suspend fun signInTestUser(email: String): String = withContext(Dispatchers.IO) {
@@ -102,9 +112,6 @@ abstract class FirestoreEmulatorTestBase {
     }
 
     private companion object {
-        const val EMULATOR_HOST = "127.0.0.1"
-        const val FIRESTORE_PORT = 8085
-        const val AUTH_PORT = 9099
         const val PROJECT_ID = "demo-no-project"
         const val DEFAULT_PASSWORD = "password123"
         const val AUTH_TIMEOUT_MS = 5000L
