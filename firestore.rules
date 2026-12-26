@@ -1,0 +1,306 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL PRIMITIVES ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Bootstrapped admin via verified Google email claim (safe for list queries with 0 DB reads)
+    function isTokenAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email == 'work.ryan.wright@gmail.com';
+    }
+
+    // Full admin check including /admins/{uid} document lookup (for single-doc reads/writes)
+    function isAdmin() {
+      return isTokenAdmin() ||
+             (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // --- VALIDATION HELPERS ---
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+             data.role is string && data.role in ['ADMIN', 'EMPLOYEE', 'CLIENT'] &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidRateSettings(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.plumbingRate is number && data.plumbingRate >= 0 && data.plumbingRate <= 5000 &&
+             data.electricalRate is number && data.electricalRate >= 0 && data.electricalRate <= 5000 &&
+             data.carpentryRate is number && data.carpentryRate >= 0 && data.carpentryRate <= 5000 &&
+             data.exteriorRate is number && data.exteriorRate >= 0 && data.exteriorRate <= 5000 &&
+             data.dispatchFee is number && data.dispatchFee >= 0 && data.dispatchFee <= 2000 &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidJobSite(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.localId is int && data.localId >= 0 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120 &&
+             data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+             data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+             data.radiusMeters is number && data.radiusMeters > 0 && data.radiusMeters <= 50000 &&
+             data.hourlyBillRate is number && data.hourlyBillRate >= 0 && data.hourlyBillRate <= 5000 &&
+             data.active is bool &&
+             (!('clientLocalId' in data) || data.clientLocalId == null || data.clientLocalId is int) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidClientRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.localId is int && data.localId >= 0 &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120 &&
+             data.contactPerson is string && data.contactPerson.size() >= 1 && data.contactPerson.size() <= 100 &&
+             (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 40)) &&
+             (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 150)) &&
+             (!('billingAddress' in data) || data.billingAddress == null || (data.billingAddress is string && data.billingAddress.size() <= 250)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidShiftLog(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.localId is int && data.localId >= 0 &&
+             data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 100 &&
+             data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 120 &&
+             data.clockInTime is int && data.clockInTime >= 0 &&
+             data.clockOutTime is int && data.clockOutTime >= 0 &&
+             data.breakMinutes is int && data.breakMinutes >= 0 && data.breakMinutes <= 480 &&
+             (!('submissionLat' in data) || (data.submissionLat is number && data.submissionLat >= -90 && data.submissionLat <= 90)) &&
+             (!('submissionLng' in data) || (data.submissionLng is number && data.submissionLng >= -180 && data.submissionLng <= 180)) &&
+             (!('distanceFromSiteMeters' in data) || (data.distanceFromSiteMeters is number && data.distanceFromSiteMeters >= 0)) &&
+             data.isGeofenceVerified is bool &&
+             data.workSummary is string && data.workSummary.size() <= 2000 &&
+             data.status is string && data.status in ['PENDING', 'APPROVED', 'FLAGGED'] &&
+             (!('verifiedBy' in data) || data.verifiedBy == null || (data.verifiedBy is string && data.verifiedBy.size() <= 100)) &&
+             (!('adminNote' in data) || data.adminNote == null || (data.adminNote is string && data.adminNote.size() <= 500)) &&
+             (!('photoCount' in data) || (data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 100)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidInvoiceRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.localId is int && data.localId >= 0 &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60 &&
+             data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 120 &&
+             (!('jobSiteLocalId' in data) || data.jobSiteLocalId is int) &&
+             (!('month' in data) || (data.month is int && data.month >= 1 && data.month <= 12)) &&
+             (!('year' in data) || (data.year is int && data.year >= 2020 && data.year <= 2100)) &&
+             data.totalHours is number && data.totalHours >= 0 && data.totalHours <= 10000 &&
+             data.hourlyRate is number && data.hourlyRate >= 0 && data.hourlyRate <= 5000 &&
+             data.grossAmount is number && data.grossAmount >= 0 && data.grossAmount <= 1000000 &&
+             data.status is string && data.status in ['DRAFT', 'FINALIZED', 'PAID'] &&
+             (!('encryptedPayload' in data) || (data.encryptedPayload is string && data.encryptedPayload.size() <= 10000)) &&
+             data.sha256Seal is string && data.sha256Seal.size() >= 8 && data.sha256Seal.size() <= 128 &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    // --- ADMIN REGISTRY (Read-only for verified admin lookup) ---
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isTokenAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // --- USER PROFILES ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       (request.auth.uid == userId || isAdmin()) &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'email', 'role', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'role', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       isValidUserProfile(incoming()) &&
+                       (incoming().role in ['EMPLOYEE', 'CLIENT'] || isTokenAdmin());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) && (
+                         isAdmin() || (
+                           request.auth.uid == userId &&
+                           incoming().userId == existing().userId &&
+                           incoming().role == existing().role &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+
+      // --- RATE SETTINGS ---
+      match /rate_settings/{settingId} {
+        allow get: if isSignedIn() && isValidId(settingId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(settingId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().keys().hasAll(['userId', 'plumbingRate', 'electricalRate', 'carpentryRate', 'exteriorRate', 'dispatchFee', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'plumbingRate', 'electricalRate', 'carpentryRate', 'exteriorRate', 'dispatchFee', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidRateSettings(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(settingId) &&
+                         isValidRateSettings(incoming(), userId) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             incoming().userId == existing().userId &&
+                             incoming().createdAt == existing().createdAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['plumbingRate', 'electricalRate', 'carpentryRate', 'exteriorRate', 'dispatchFee', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(settingId) && (request.auth.uid == userId || isAdmin());
+      }
+
+      // --- JOB SITES ---
+      match /job_sites/{siteId} {
+        allow get: if isSignedIn() && isValidId(siteId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(siteId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().keys().hasAll(['userId', 'localId', 'name', 'clientName', 'latitude', 'longitude', 'radiusMeters', 'hourlyBillRate', 'active', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'name', 'clientName', 'latitude', 'longitude', 'radiusMeters', 'hourlyBillRate', 'active', 'clientLocalId', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidJobSite(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(siteId) &&
+                         isValidJobSite(incoming(), userId) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             incoming().userId == existing().userId &&
+                             incoming().localId == existing().localId &&
+                             incoming().createdAt == existing().createdAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'clientName', 'latitude', 'longitude', 'radiusMeters', 'hourlyBillRate', 'active', 'clientLocalId', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(siteId) && (request.auth.uid == userId || isAdmin());
+      }
+
+      // --- CLIENTS ---
+      match /clients/{clientId} {
+        allow get: if isSignedIn() && isValidId(clientId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(clientId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().keys().hasAll(['userId', 'localId', 'companyName', 'contactPerson', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'companyName', 'contactPerson', 'phone', 'email', 'billingAddress', 'notes', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidClientRecord(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(clientId) &&
+                         isValidClientRecord(incoming(), userId) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             incoming().userId == existing().userId &&
+                             incoming().localId == existing().localId &&
+                             incoming().createdAt == existing().createdAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'contactPerson', 'phone', 'email', 'billingAddress', 'notes', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(clientId) && (request.auth.uid == userId || isAdmin());
+      }
+
+      // --- SHIFTS ---
+      match /shifts/{shiftId} {
+        allow get: if isSignedIn() && isValidId(shiftId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(shiftId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().keys().hasAll(['userId', 'localId', 'employeeName', 'siteName', 'clockInTime', 'clockOutTime', 'breakMinutes', 'isGeofenceVerified', 'workSummary', 'status', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'employeeName', 'siteName', 'clockInTime', 'clockOutTime', 'breakMinutes', 'submissionLat', 'submissionLng', 'distanceFromSiteMeters', 'isGeofenceVerified', 'workSummary', 'status', 'verifiedBy', 'adminNote', 'photoCount', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidShiftLog(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(shiftId) &&
+                         isValidShiftLog(incoming(), userId) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             existing().status != 'APPROVED' &&
+                             incoming().userId == existing().userId &&
+                             incoming().localId == existing().localId &&
+                             incoming().createdAt == existing().createdAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['workSummary', 'status', 'verifiedBy', 'adminNote', 'photoCount', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(shiftId) && (request.auth.uid == userId || isAdmin());
+      }
+
+      // --- INVOICES ---
+      match /invoices/{invoiceId} {
+        allow get: if isSignedIn() && isValidId(invoiceId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isTokenAdmin());
+
+        allow create: if isSignedIn() &&
+                         isValidId(invoiceId) &&
+                         (request.auth.uid == userId || isAdmin()) &&
+                         incoming().keys().hasAll(['userId', 'localId', 'invoiceNumber', 'clientName', 'totalHours', 'hourlyRate', 'grossAmount', 'status', 'sha256Seal', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'localId', 'invoiceNumber', 'clientName', 'jobSiteLocalId', 'month', 'year', 'totalHours', 'hourlyRate', 'grossAmount', 'status', 'encryptedPayload', 'sha256Seal', 'createdAt', 'updatedAt']) &&
+                         incoming().createdAt is timestamp &&
+                         incoming().createdAt <= request.time &&
+                         isValidInvoiceRecord(incoming(), userId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(invoiceId) &&
+                         isValidInvoiceRecord(incoming(), userId) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             existing().status != 'PAID' &&
+                             incoming().userId == existing().userId &&
+                             incoming().localId == existing().localId &&
+                             incoming().createdAt == existing().createdAt &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(invoiceId) && (request.auth.uid == userId || isAdmin());
+      }
+    }
+  }
+}

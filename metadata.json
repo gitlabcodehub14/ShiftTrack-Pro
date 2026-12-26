@@ -1,0 +1,6 @@
+{
+  "name": "ShiftTrack Pro",
+  "description": "2-user enterprise shift verification, strict geofence auditing with photo proof of work, monthly payroll, and AES-256 encrypted invoicing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

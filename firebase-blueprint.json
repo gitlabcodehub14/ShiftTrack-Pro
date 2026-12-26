@@ -1,0 +1,369 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated user profile and role assignment for Handyman De Pataz ShiftTrack Pro.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile document."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User full name or business display name."
+        },
+        "email": {
+          "type": "string",
+          "description": "Google account email address."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "EMPLOYEE", "CLIENT"],
+          "description": "Assigned organizational role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "displayName", "email", "role", "createdAt"]
+    },
+    "CloudRateSettings": {
+      "title": "Service & Dispatch Rate Settings",
+      "description": "Handyman De Pataz service hourly rates and base dispatch fee persisted in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID."
+        },
+        "plumbingRate": {
+          "type": "number",
+          "description": "Hourly plumbing rate in USD."
+        },
+        "electricalRate": {
+          "type": "number",
+          "description": "Hourly electrical rate in USD."
+        },
+        "carpentryRate": {
+          "type": "number",
+          "description": "Hourly carpentry rate in USD."
+        },
+        "exteriorRate": {
+          "type": "number",
+          "description": "Hourly exterior maintenance rate in USD."
+        },
+        "dispatchFee": {
+          "type": "number",
+          "description": "Base service call dispatch fee in USD."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "plumbingRate", "electricalRate", "carpentryRate", "exteriorRate", "dispatchFee", "createdAt"]
+    },
+    "CloudJobSite": {
+      "title": "Cloud Job Site",
+      "description": "Geofenced worksite configuration synchronized to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID."
+        },
+        "localId": {
+          "type": "integer",
+          "description": "Local Room primary key identifier."
+        },
+        "name": {
+          "type": "string",
+          "description": "Worksite name."
+        },
+        "clientName": {
+          "type": "string",
+          "description": "Associated client name."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "Site latitude."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "Site longitude."
+        },
+        "radiusMeters": {
+          "type": "number",
+          "description": "Allowed geofence radius in meters."
+        },
+        "hourlyBillRate": {
+          "type": "number",
+          "description": "Hourly billing rate for this job site."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the worksite is active."
+        },
+        "clientLocalId": {
+          "type": "integer",
+          "description": "Optional local client record ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "localId", "name", "clientName", "latitude", "longitude", "radiusMeters", "hourlyBillRate", "active", "createdAt"]
+    },
+    "CloudClientRecord": {
+      "title": "Cloud Client Record",
+      "description": "Client directory entry synchronized to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID."
+        },
+        "localId": {
+          "type": "integer",
+          "description": "Local Room primary key."
+        },
+        "companyName": {
+          "type": "string",
+          "description": "Client or property management company name."
+        },
+        "contactPerson": {
+          "type": "string",
+          "description": "Primary client contact person."
+        },
+        "phone": {
+          "type": "string",
+          "description": "Optional phone number."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional email address."
+        },
+        "billingAddress": {
+          "type": "string",
+          "description": "Optional billing address."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional client service notes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "localId", "companyName", "contactPerson", "createdAt"]
+    },
+    "CloudShiftLog": {
+      "title": "Cloud Shift Log",
+      "description": "Field work shift attendance, geofence audit, and notes record.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID."
+        },
+        "localId": {
+          "type": "integer",
+          "description": "Local Room shift ID."
+        },
+        "employeeName": {
+          "type": "string",
+          "description": "Field technician display name."
+        },
+        "siteName": {
+          "type": "string",
+          "description": "Job site name."
+        },
+        "clockInTime": {
+          "type": "integer",
+          "description": "Shift clock-in epoch milliseconds."
+        },
+        "clockOutTime": {
+          "type": "integer",
+          "description": "Shift clock-out epoch milliseconds."
+        },
+        "breakMinutes": {
+          "type": "integer",
+          "description": "Deducted break duration in minutes."
+        },
+        "submissionLat": {
+          "type": "number",
+          "description": "GPS latitude at submission."
+        },
+        "submissionLng": {
+          "type": "number",
+          "description": "GPS longitude at submission."
+        },
+        "distanceFromSiteMeters": {
+          "type": "number",
+          "description": "Haversine distance from geofence center in meters."
+        },
+        "isGeofenceVerified": {
+          "type": "boolean",
+          "description": "Whether shift was submitted within allowed perimeter."
+        },
+        "workSummary": {
+          "type": "string",
+          "description": "Diagnostic and work performed notes."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "FLAGGED"],
+          "description": "Audit approval status."
+        },
+        "verifiedBy": {
+          "type": "string",
+          "description": "Admin who verified the shift."
+        },
+        "adminNote": {
+          "type": "string",
+          "description": "Optional executive audit note."
+        },
+        "photoCount": {
+          "type": "integer",
+          "description": "Number of on-site proof photos attached."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "localId", "employeeName", "siteName", "clockInTime", "clockOutTime", "breakMinutes", "isGeofenceVerified", "workSummary", "status", "createdAt"]
+    },
+    "CloudInvoiceRecord": {
+      "title": "Cloud Invoice Record",
+      "description": "AES-sealed invoice ledger record synchronized to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner UID."
+        },
+        "localId": {
+          "type": "integer",
+          "description": "Local Room invoice ID."
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "description": "Unique invoice number."
+        },
+        "clientName": {
+          "type": "string",
+          "description": "Billed client name."
+        },
+        "jobSiteLocalId": {
+          "type": "integer",
+          "description": "Associated local job site ID."
+        },
+        "month": {
+          "type": "integer",
+          "description": "Billing month (1-12)."
+        },
+        "year": {
+          "type": "integer",
+          "description": "Billing year."
+        },
+        "totalHours": {
+          "type": "number",
+          "description": "Total net billable hours."
+        },
+        "hourlyRate": {
+          "type": "number",
+          "description": "Hourly rate billed."
+        },
+        "grossAmount": {
+          "type": "number",
+          "description": "Total billed amount in USD."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "FINALIZED", "PAID"],
+          "description": "Invoice settlement status."
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "description": "AES-256-GCM encrypted invoice payload."
+        },
+        "sha256Seal": {
+          "type": "string",
+          "description": "SHA-256 integrity seal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "localId", "invoiceNumber", "clientName", "totalHours", "hourlyRate", "grossAmount", "status", "sha256Seal", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and organizational role metadata scoped to userId."
+    },
+    "/users/{userId}/rate_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CloudRateSettings" },
+      "description": "Handyman De Pataz service and dispatch rates synced for the authenticated user."
+    },
+    "/users/{userId}/job_sites/{siteId}": {
+      "schema": { "$ref": "#/entities/CloudJobSite" },
+      "description": "Worksites and geofence coordinates synchronized per user."
+    },
+    "/users/{userId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/CloudClientRecord" },
+      "description": "Client directory records synchronized per user."
+    },
+    "/users/{userId}/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/CloudShiftLog" },
+      "description": "Field shift logs and diagnostic notes synchronized per user."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/CloudInvoiceRecord" },
+      "description": "AES-sealed invoices synchronized per user."
+    }
+  }
+}
